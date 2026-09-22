@@ -17,6 +17,22 @@ def model_hash_func(x):
     return x.model_dump()
 
 
+def metric_of(value) -> float:
+    """分析器给不出结果时是 None（视同列里其它值，也可能被 pandas 转成 NaN），一律当 0
+
+    留着 None 的话页面表格直接渲染不出来 —— 只要有一组参数没交易，这一列就变成
+    object 类型，`style.format("{:.4f}")` 会抛
+        unsupported format string passed to NoneType.__format__
+    NaN 不会抛，但同一列里一半是 nan 一半是数字也很难看。
+
+    这三项（年化收益率 / 最大回撤 / 夏普比率）在"整段没交易"时本来就等于 0：
+    没持仓就没有收益、没有回撤、没有夏普。填 0 比 nan 好读。
+    """
+    if value is None or pd.isna(value):
+        return 0.0
+    return float(value)
+
+
 @st.cache_data(hash_funcs={AkshareParams: model_hash_func})
 def gen_stock_df(ak_params: AkshareParams) -> pd.DataFrame:
     """生成股票数据（带缓存，仅供 Web UI 调用）
@@ -83,12 +99,12 @@ def run_backtrader(stock_df: pd.DataFrame, strategy: StrategyBase, bt_params: Ba
         for param in strategy.params.keys():
             par.append(x[0].params._getkwargs()[param])
 
-        # 添加性能指标
+        # 添加性能指标。metric_of 会把 None / NaN 收成 0，见它的注释
         par.extend(
             [
-                x[0].analyzers.returns.get_analysis()["rnorm100"],
-                x[0].analyzers.drawdown.get_analysis()["max"]["drawdown"],
-                x[0].analyzers.sharpe.get_analysis()["sharperatio"],
+                metric_of(x[0].analyzers.returns.get_analysis()["rnorm100"]),
+                metric_of(x[0].analyzers.drawdown.get_analysis()["max"]["drawdown"]),
+                metric_of(x[0].analyzers.sharpe.get_analysis()["sharperatio"]),
             ]
         )
         par_list.append(par)
