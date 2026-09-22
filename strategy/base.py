@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import Dict, List, Optional, Tuple
 
 import backtrader as bt
 
@@ -10,6 +10,25 @@ class BaseStrategy(bt.Strategy):
 
     _name = "base"
     params = (("printlog", False),)
+
+    def signal_context(self) -> Dict[str, float]:
+        """当前 bar 上用于判断买卖的指标值
+
+        只读展示用途：定时监控会把返回值拼进邮件正文，说明信号依据。
+        必须在指标就绪后调用（minperiod 之前取不到值）。
+
+        Returns:
+            Dict[str, float]: {展示名: 数值}，默认无
+        """
+        return {}
+
+    def overlay_periods(self) -> List[Tuple[str, int]]:
+        """需要在行情图上叠加的均线
+
+        Returns:
+            List[Tuple[str, int]]: [(图例名, 周期)]，默认无
+        """
+        return []
 
     def log(self, txt: str, dt: Optional[bt.datetime.date] = None, doprint: bool = False) -> None:
         """Logging function for this strategy"""

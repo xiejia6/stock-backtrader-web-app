@@ -1,0 +1,119 @@
+"""定时监控的配置模型与执行结果模型
+
+刻意不放 pandas / 回测对象：这些模型要能直接序列化进 SQLite 和 Streamlit 表格。
+"""
+
+from typing import Any, Dict, List, Literal, Optional
+
+from pydantic import BaseModel, Field
+
+from utils.schemas import AkshareParams
+
+
+class SmtpConfig(BaseModel):
+    """SMTP 发信配置"""
+
+    host: str = ""
+    port: int = 465
+    use_ssl: bool = True
+    username: str = ""
+    password: str = ""
+    sender: str = ""
+    recipients: List[str] = Field(default_factory=list)
+
+    @property
+    def from_addr(self) -> str:
+        """发件地址，未单独配置时退回登录用户名"""
+        return self.sender or self.username
+
+    @property
+    def is_ready(self) -> bool:
+        return bool(self.host and self.from_addr and self.recipients)
+
+
+class JobConfig(BaseModel):
+    """一个定时监控任务
+
+    一个任务 = 固定股票 + 固定策略参数 + 一条 cron。
+    跟回测页的区别：回测页在参数网格上做寻优，这里只跑一组定参，
+    因为要判断的是"当下该不该动手"，不是一个参数区间。
+    """
+
+    id: Optional[int] = None
+    name: str
+    enabled: bool = True
+    symbol: str
+    period: str = "daily"
+    adjust: str = "qfq"
+    strategy: str = "Ma"
+    params: Dict[str, Any] = Field(default_factory=dict)
+    # 5 段式 cron（分 时 日 月 周），按 Asia/Shanghai 解释
+    cron: str = "30 15 * * 1-5"
+    # signal: 只有出现新买卖信号才发信；always: 每次执行都发（日报）
+    notify_mode: Literal["signal", "always"] = "signal"
+    # 喂给回测的历史长度。太短指标不充分，太长每次拉数据变慢。
+    # 资金和股数不在这里：信号判定只关心持仓是否为空，不关心仓位多大，
+    # 而配错了会影响信号，所以定死在 signals.py 里。见该模块的 _build_cerebro。
+    lookback_days: int = 500
+
+    def to_akshare(self, start_date: str, end_date: str) -> AkshareParams:
+        """拼出这一次执行要用的 akshare 参数"""
+        return AkshareParams(
+            symbol=self.symbol,
+            period=self.period,
+            start_date=start_date,
+            end_date=end_date,
+            adjust=self.adjust,
+        )
+
+
+class Overlay(BaseModel):
+    """行情图上要叠加的均线"""
+
+    label: str
+    period: int
+
+
+class TradePoint(BaseModel):
+    """策略历史上的一次买卖动作"""
+
+    date: str
+    action: Literal["BUY", "SELL"]
+    price: float
+
+
+class SignalResult(BaseModel):
+    """一次信号判定的结果"""
+
+    # 最后一根 bar 上策略的动作，NONE 表示维持现状、不动手
+    signal: Literal["BUY", "SELL", "NONE"] = "NONE"
+    bar_date: Optional[str] = None
+    # 信号价 = 触发信号那根 bar 的收盘价。backtrader 的市价单在下一根 bar
+    # 开盘才成交，所以这是"判断依据价"，实盘成交价会落在次日开盘附近
+    price: Optional[float] = None
+    close: float = 0.0
+    change_pct: Optional[float] = None
+    # 期末持仓股数，非 0 表示当前处于持仓状态
+    position: int = 0
+    # 指标快照，说明信号依据
+    context: Dict[str, float] = Field(default_factory=dict)
+    overlays: List[Overlay] = Field(default_factory=list)
+    # 全部历史买卖点，用于在图上标出
+    trades: List[TradePoint] = Field(default_factory=list)
+    bars: int = 0
+
+
+class RunRecord(BaseModel):
+    """一次任务的执行记录"""
+
+    id: Optional[int] = None
+    job_id: int
+    job_name: str
+    started_at: str
+    finished_at: Optional[str] = None
+    status: Literal["ok", "error"] = "ok"
+    signal: Optional[str] = None
+    bar_date: Optional[str] = None
+    price: Optional[float] = None
+    notified: bool = False
+    message: str = ""

@@ -1,3 +1,5 @@
+from typing import Dict, List, Tuple
+
 import backtrader as bt
 
 from .base import BaseStrategy
@@ -20,10 +22,19 @@ class MaCrossStrategy(BaseStrategy):
         self.buycomm = None
 
         # Add a MovingAverageSimple indicator
-        ma_fast = bt.ind.SMA(period=self.params.fast_length)
-        ma_slow = bt.ind.SMA(period=self.params.slow_length)
+        self.ma_fast = bt.ind.SMA(period=self.params.fast_length)
+        self.ma_slow = bt.ind.SMA(period=self.params.slow_length)
 
-        self.crossover = bt.ind.CrossOver(ma_fast, ma_slow)
+        self.crossover = bt.ind.CrossOver(self.ma_fast, self.ma_slow)
+
+    def signal_context(self) -> Dict[str, float]:
+        return {"MA fast": round(self.ma_fast[0], 3), "MA slow": round(self.ma_slow[0], 3)}
+
+    def overlay_periods(self) -> List[Tuple[str, int]]:
+        return [
+            ("MA fast", self.params.fast_length),
+            ("MA slow", self.params.slow_length),
+        ]
 
     def next(self) -> None:
         # Simply log the closing price of the series from the reference

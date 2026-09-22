@@ -1,3 +1,5 @@
+from typing import Dict, List, Tuple
+
 import backtrader as bt
 
 from .base import BaseStrategy
@@ -24,6 +26,12 @@ class MaStrategy(BaseStrategy):
 
         # Add a MovingAverageSimple indicator
         self.sma = bt.indicators.SMA(self.datas[0], period=self.params.maperiod)
+
+    def signal_context(self) -> Dict[str, float]:
+        return {f"MA{self.params.maperiod}": round(self.sma[0], 3)}
+
+    def overlay_periods(self) -> List[Tuple[str, int]]:
+        return [(f"MA{self.params.maperiod}", self.params.maperiod)]
 
     def next(self) -> None:
         # Simply log the closing price of the series from the reference

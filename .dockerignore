@@ -1,0 +1,19 @@
+# 运行期数据：靠 compose 挂卷，不进镜像
+data/
+logs/
+# 开发期产物
+.git/
+.gitignore
+.idea/
+.vscode/
+.claude/
+.pre-commit-config.yaml
+__pycache__/
+*.py[cod]
+.pytest_cache/
+tests/
+# 文档与演示素材，镜像里用不到
+*.md
+demo.gif
+# 本地密钥
+.env

@@ -3,6 +3,8 @@ from streamlit_echarts import st_pyecharts
 
 from charts import draw_pro_kline, draw_result_line
 from frames import akshare_selector_ui, backtrader_selector_ui, params_selector_ui
+from monitor.scheduler import start_scheduler
+from utils.data import to_backtrader_df
 from utils.labels import METRIC_PRECISION, N_METRICS, display_name
 from utils.load import load_strategy
 from utils.logs import logger
@@ -13,6 +15,10 @@ st.set_page_config(page_title="backtrader", page_icon=":chart_with_upwards_trend
 
 
 def main():
+    # 定时监控调度器：Docker 里由 serve.py 提前启动，这里是本地 `streamlit run`
+    # 的兜底入口（Streamlit 要有人打开页面才会执行脚本）。
+    start_scheduler()
+
     ak_params = akshare_selector_ui()
     bt_params = backtrader_selector_ui()
     if ak_params.symbol:
@@ -31,18 +37,8 @@ def main():
         if submitted:
             logger.info(f"akshare: {ak_params}")
             logger.info(f"backtrader: {bt_params}")
-            stock_df = stock_df.rename(
-                columns={
-                    "日期": "date",
-                    "开盘": "open",
-                    "收盘": "close",
-                    "最高": "high",
-                    "最低": "low",
-                    "成交量": "volume",
-                }
-            )
             strategy = StrategyBase(name=name, params=params)
-            par_df = run_backtrader(stock_df, strategy, bt_params)
+            par_df = run_backtrader(to_backtrader_df(stock_df), strategy, bt_params)
             par_df_display = par_df.rename(columns=display_name)
             metric_cols = par_df_display.columns[-N_METRICS:]
             st.dataframe(

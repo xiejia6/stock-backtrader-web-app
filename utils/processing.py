@@ -1,11 +1,11 @@
 import logging
 
-import akshare as ak
 import backtrader as bt
 import backtrader.analyzers as btanalyzers
 import pandas as pd
 import streamlit as st
 
+from .data import fetch_stock_df
 from .feeds import FastPandasData
 from .logs import logger
 from .schemas import AkshareParams, BacktraderParams, StrategyBase
@@ -13,12 +13,13 @@ from .schemas import AkshareParams, BacktraderParams, StrategyBase
 logging.getLogger("streamlit.runtime.scriptrunner_utils").setLevel(logging.ERROR)
 
 
-model_hash_func = lambda x: x.model_dump()
+def model_hash_func(x):
+    return x.model_dump()
 
 
 @st.cache_data(hash_funcs={AkshareParams: model_hash_func})
 def gen_stock_df(ak_params: AkshareParams) -> pd.DataFrame:
-    """生成股票数据
+    """生成股票数据（带缓存，仅供 Web UI 调用）
 
     Args:
         ak_params (AkshareParams): akshare 参数
@@ -26,10 +27,7 @@ def gen_stock_df(ak_params: AkshareParams) -> pd.DataFrame:
     Returns:
         pd.DataFrame: 股票历史数据
     """
-    df = ak.stock_zh_a_hist(**ak_params.model_dump())
-    if not df.empty:
-        return df[["日期", "开盘", "收盘", "最高", "最低", "成交量"]]
-    return pd.DataFrame()
+    return fetch_stock_df(ak_params)
 
 
 @st.cache_data(hash_funcs={StrategyBase: model_hash_func, BacktraderParams: model_hash_func})
@@ -37,16 +35,14 @@ def run_backtrader(stock_df: pd.DataFrame, strategy: StrategyBase, bt_params: Ba
     """运行回测
 
     Args:
-        stock_df (pd.DataFrame): 股票数据
+        stock_df (pd.DataFrame): 已由 utils.data.to_backtrader_df 规范化的股票数据
+            （英文列名 + DatetimeIndex）
         strategy (StrategyBase): 策略名称和参数
         bt_params (BacktraderParams): 回测参数
 
     Returns:
         pd.DataFrame: 回测结果
     """
-    # 设置日期索引
-    stock_df.index = pd.to_datetime(stock_df["date"])
-
     # 创建数据源
     data = FastPandasData(dataname=stock_df, fromdate=bt_params.start_date, todate=bt_params.end_date)
 

@@ -27,7 +27,7 @@ LABELS = {**PARAM_LABELS, **METRIC_LABELS}
 N_METRICS = len(METRIC_LABELS)
 
 # 指标列的展示精度：原始值是 float64，不截断会显示成 0.03303148642689645
-METRIC_PRECISION = 2
+METRIC_PRECISION = 3
 
 
 def display_name(column: str) -> str:

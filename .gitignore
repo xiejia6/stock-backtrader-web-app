@@ -1,6 +1,8 @@
 *.h5
 *.ipynb
 .pytest_cache/
+# 定时监控的 SQLite 库（任务配置 + 执行记录），属于运行期数据
+data/
 .vscode/
 tests/unused/*
 # Byte-compiled / optimized / DLL files
