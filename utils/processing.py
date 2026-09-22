@@ -70,7 +70,11 @@ def run_backtrader(stock_df: pd.DataFrame, strategy: StrategyBase, bt_params: Ba
         raise ValueError(f"无法找到策略: {strategy.name}Strategy")
 
     # 运行回测
-    back = cerebro.run()
+    # maxcpus=1 强制走单进程分支：optstrategy 会把 itertools.product 迭代器存进
+    # cerebro.strats，而 maxcpus 默认为 None 时会 Pool(None) 吃满所有核心，
+    # Windows 只有 spawn，pickle 整个 Cerebro 时会抛
+    # "cannot pickle 'itertools.product' object"。参数组合最多 22 组，单进程足够。
+    back = cerebro.run(maxcpus=1)
 
     # 处理回测结果
     par_list = []
