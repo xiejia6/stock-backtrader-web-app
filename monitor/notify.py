@@ -10,7 +10,7 @@ import smtplib
 from datetime import datetime
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate
-from typing import Optional
+from typing import List, Optional
 
 from .schemas import JobConfig, SignalResult, SmtpConfig
 
@@ -31,11 +31,20 @@ def resolve_password(smtp: SmtpConfig) -> str:
     return os.environ.get("SMTP_PASSWORD") or smtp.password
 
 
+def resolve_recipients(job: JobConfig, smtp: SmtpConfig) -> List[str]:
+    """这次该发给谁：任务自己的收件人优先，任务没配才用全局默认
+
+    收件人跟着任务走 —— 不同股票的通知可能要给不同的人，而发件账号是全局的。
+    """
+    return job.recipients or smtp.recipients
+
+
 def send_mail(
     smtp: SmtpConfig,
     subject: str,
     html_body: str,
     image: Optional[bytes] = None,
+    recipients: Optional[List[str]] = None,
 ) -> None:
     """发送一封 HTML 邮件
 
@@ -44,15 +53,17 @@ def send_mail(
         subject (str): 邮件主题
         html_body (str): 邮件正文，图片用 <img src="cid:{IMAGE_CID}"> 引用
         image (Optional[bytes]): 内嵌 PNG，None 表示不带图
+        recipients (Optional[List[str]]): 收件地址，None 表示用全局默认
 
     Raises:
         smtplib.SMTPException: 发送失败
         OSError: 连不上服务器
     """
+    to_addrs = smtp.recipients if recipients is None else recipients
     msg = EmailMessage()
     msg["Subject"] = subject
     msg["From"] = formataddr(("Stock Monitor", smtp.from_addr))
-    msg["To"] = ", ".join(smtp.recipients)
+    msg["To"] = ", ".join(to_addrs)
     msg["Date"] = formatdate(localtime=True)
     # 纯文本兜底，客户端不渲染 HTML 时至少能看到一句话
     msg.set_content("本邮件为 HTML 格式，请用支持 HTML 的邮件客户端查看。")

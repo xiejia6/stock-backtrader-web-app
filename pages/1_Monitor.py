@@ -5,7 +5,7 @@
 """
 
 from datetime import datetime
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import pandas as pd
 import streamlit as st
@@ -15,6 +15,7 @@ from monitor import notify, runner, store
 from monitor.scheduler import get_scheduler, next_run_time, sync_jobs, validate_cron
 from monitor.schemas import JobConfig, RunRecord, SmtpConfig
 from strategy import MaCrossStrategy, MaStrategy
+from utils.labels import STRATEGY_LABELS
 
 st.set_page_config(page_title="定时监控", page_icon=":alarm_clock:", layout="wide")
 
@@ -23,6 +24,18 @@ STRATEGIES = {"Ma": MaStrategy, "MaCross": MaCrossStrategy}
 PERIODS = ("daily", "weekly", "monthly")
 ADJUSTS = {"前复权": "qfq", "后复权": "hfq", "不复权": ""}
 NOTIFY_MODES = {"只在出现新买卖信号时发": "signal", "每次执行都发（日报）": "always"}
+
+# 常见邮箱的 SMTP 参数，省得去查端口和加密方式。授权码/密码仍然要自己填：
+# 这些都是各家自己的服务器，没有"公用发件通道"这回事。
+SMTP_PRESETS = {
+    "自定义": None,
+    "QQ邮箱": ("smtp.qq.com", 465, True),
+    "163邮箱": ("smtp.163.com", 465, True),
+    "126邮箱": ("smtp.126.com", 465, True),
+    "Gmail": ("smtp.gmail.com", 465, True),
+    "Outlook": ("smtp-mail.outlook.com", 587, False),
+    "阿里云企业邮箱": ("smtp.qiye.aliyun.com", 465, True),
+}
 
 # 常用的几个触发点，省得手写 cron。键是给人看的说明，值是 5 段式表达式。
 CRON_PRESETS = {
@@ -98,6 +111,15 @@ def signal_label(signal: Optional[str]) -> str:
     return notify.SIGNAL_LABELS.get(signal, signal or "-")
 
 
+def parse_recipients(raw: str) -> List[str]:
+    """把输入框里的收件地址拆成列表
+
+    中英文逗号都认：中文输入法下逗号几乎总是全角的，只按半角切会把
+    "a@x.com，b@x.com" 当成一个地址，发信时直接报错。
+    """
+    return [addr.strip() for addr in raw.replace("，", ",").split(",") if addr.strip()]
+
+
 def render_run_result(record: Optional[RunRecord]) -> None:
     """显示一次执行的结果"""
     if record is None:
@@ -125,11 +147,13 @@ def render_job_form(job: Optional[JobConfig], nonce: int) -> None:
 
     # 策略和 cron 放在 form 外面。form 内的控件改动要等提交才生效，
     # 放里面会导致「切换策略后参数输入框不跟着变」「选预设填不进 cron」。
-    strategy_name = st.selectbox(
+    # format_func 只改显示，返回的仍是 Ma / MaCross —— 这个键要拼成类名。
+    strategy_key = st.selectbox(
         "策略",
         list(STRATEGIES),
         index=index_of(STRATEGIES, job.strategy if editing else "Ma"),
         key=widget_key("strategy", target, nonce),
+        format_func=lambda k: STRATEGY_LABELS.get(k, k),
         help="下拉里的参数会跟着策略变，填入的是定参（不是寻优区间）",
     )
 
@@ -202,8 +226,16 @@ def render_job_form(job: Optional[JobConfig], nonce: int) -> None:
                 help="喂给回测的历史长度。太短指标不充分，太长每次拉数据变慢",
             )
 
+        recipients = st.text_input(
+            "收件地址",
+            value=", ".join(job.recipients if editing else []),
+            key=widget_key("recipients", target, nonce),
+            help="多个地址用英文逗号分隔。留空则用「邮件设置」里的默认收件人；"
+            "填了就以这里为准 —— 收件人跟着任务走，不同股票可以发给不同的人。",
+        )
+
         st.markdown("**策略参数**")
-        defaults = strategy_defaults(strategy_name)
+        defaults = strategy_defaults(strategy_key)
         saved_params = job.params if editing else {}
         param_cols = st.columns(max(len(defaults), 1))
         params: Dict[str, Any] = {}
@@ -230,7 +262,7 @@ def render_job_form(job: Optional[JobConfig], nonce: int) -> None:
     if not symbol.strip():
         st.error("股票代码不能为空")
         return
-    params = params or strategy_defaults(strategy_name)
+    params = params or strategy_defaults(strategy_key)
     if error := validate_cron(cron):
         st.error(f"cron 表达式无效：{error}")
         return
@@ -244,10 +276,11 @@ def render_job_form(job: Optional[JobConfig], nonce: int) -> None:
                 symbol=symbol.strip(),
                 period=period,
                 adjust=ADJUSTS[adjust],
-                strategy=strategy_name,
+                strategy=strategy_key,
                 params=params,
                 cron=cron.strip(),
                 notify_mode=NOTIFY_MODES[notify_label],
+                recipients=parse_recipients(recipients),
                 lookback_days=int(lookback_days),
             )
         )
@@ -282,8 +315,9 @@ def render_job_list() -> None:
             {
                 "任务": job.name,
                 "代码": job.symbol,
-                "策略": job.strategy,
+                "策略": STRATEGY_LABELS.get(job.strategy, job.strategy),
                 "参数": ", ".join(f"{k}={v}" for k, v in job.params.items()),
+                "收件人": ", ".join(job.recipients) or "（用默认）",
                 "cron": job.cron,
                 "启用": "是" if job.enabled else "否",
                 "下次触发": next_run_time(job.id) or "-",
@@ -343,20 +377,47 @@ def render_job_actions() -> None:
         render_run_result(record)
 
 
+def smtp_preset_of(host: str) -> str:
+    """反查保存的服务器地址对应哪个预设，匹配不上就是自定义"""
+    for label, preset in SMTP_PRESETS.items():
+        if preset and preset[0] == host:
+            return label
+    return "自定义"
+
+
 def render_smtp_tab() -> None:
     """SMTP 配置与测试发信"""
     smtp = store.load_smtp()
+    st.caption(
+        "发件用的是某个具体的邮箱账号，没有「公用发件通道」这回事 —— 免费开放的中继早被垃圾邮件"
+        "用滥、全给封了。最省事的是拿自己已有的邮箱开 SMTP（QQ/163 等要给的是授权码，不是登录密码）。"
+    )
     st.caption("密码优先读环境变量 `SMTP_PASSWORD`：容器部署时用它注入，就不必把密码落到 SQLite 里。")
 
+    # 选预设只改下面几个输入框的初始值，不改已保存的配置；不改的话按自定义手填
+    preset_label = st.selectbox(
+        "邮箱服务商",
+        list(SMTP_PRESETS),
+        index=index_of(list(SMTP_PRESETS), smtp_preset_of(smtp.host)),
+        key="smtp_preset",
+        help="选一个自动填好服务器 / 端口 / SSL，账号密码仍然要自己填",
+    )
+    preset = SMTP_PRESETS[preset_label]
+    host_default, port_default, ssl_default = preset if preset else (smtp.host, smtp.port, smtp.use_ssl)
+
     with st.form("smtp_form"):
-        host = st.text_input("SMTP 服务器", value=smtp.host, help="如 smtp.qq.com、smtp.163.com")
+        host = st.text_input("SMTP 服务器", value=host_default, help="如 smtp.qq.com、smtp.163.com")
         col_port, col_ssl = st.columns(2)
-        port = col_port.number_input("端口", value=int(smtp.port), min_value=1, max_value=65535, step=1)
-        use_ssl = col_ssl.checkbox("使用 SSL", value=smtp.use_ssl, help="465 端口勾选；587 端口走 STARTTLS 则不勾")
+        port = col_port.number_input("端口", value=int(port_default), min_value=1, max_value=65535, step=1)
+        use_ssl = col_ssl.checkbox("使用 SSL", value=ssl_default, help="465 端口勾选；587 端口走 STARTTLS 则不勾")
         username = st.text_input("登录用户名", value=smtp.username, help="通常就是邮箱地址")
         password = st.text_input("密码 / 授权码", value=smtp.password, type="password")
         sender = st.text_input("发件地址", value=smtp.sender, help="留空则用登录用户名")
-        recipients = st.text_input("收件地址", value=", ".join(smtp.recipients), help="多个地址用英文逗号分隔")
+        recipients = st.text_input(
+            "默认收件地址",
+            value=", ".join(smtp.recipients),
+            help="多个地址用英文逗号分隔。任务自己填了收件地址就以任务为准，这里是兜底",
+        )
         saved = st.form_submit_button("保存", type="primary")
 
     if saved:
@@ -368,7 +429,7 @@ def render_smtp_tab() -> None:
                 username=username.strip(),
                 password=password,
                 sender=sender.strip(),
-                recipients=[a.strip() for a in recipients.split(",") if a.strip()],
+                recipients=parse_recipients(recipients),
             )
         )
         st.session_state["flash"] = "SMTP 配置已保存"
@@ -377,9 +438,9 @@ def render_smtp_tab() -> None:
     st.divider()
     st.subheader("发送测试邮件")
     st.caption("会带一张小图，用来验证内嵌图片（cid）这条链路 —— 邮件里最容易出问题的就是它。")
-    test_to = st.text_input("测试收件地址", value=", ".join(smtp.recipients), help="留空则用上面配置的收件地址")
+    test_to = st.text_input("测试收件地址", value=", ".join(smtp.recipients), help="留空则用上面配置的默认收件地址")
     if st.button("发送测试邮件"):
-        target = SmtpConfig(**{**smtp.model_dump(), "recipients": [a.strip() for a in test_to.split(",") if a.strip()]})
+        target = SmtpConfig(**{**smtp.model_dump(), "recipients": parse_recipients(test_to) or smtp.recipients})
         if not target.is_ready:
             st.error("SMTP 未配置完整：服务器、发件人、收件人都要有")
             return

@@ -110,15 +110,19 @@ def _maybe_notify(
         return False, f"{result.bar_date} 的 {result.signal} 信号已通知过，跳过"
 
     smtp = store.load_smtp()
-    if not smtp.is_ready:
-        return False, "SMTP 未配置完整（host / 发件人 / 收件人），未发送邮件"
+    if not smtp.server_ready:
+        return False, "SMTP 未配置完整（服务器 / 发件人），未发送邮件"
+
+    recipients = notify.resolve_recipients(job, smtp)
+    if not recipients:
+        return False, "任务和全局配置都没有收件地址，未发送邮件"
 
     image = render_signal_chart(stock_df, result, title=notify.build_chart_title(job, result))
     subject = notify.build_subject(job, result)
     html_body = notify.render_signal_html(job, result, triggered_at)
 
     try:
-        notify.send_mail(smtp, subject=subject, html_body=html_body, image=image)
+        notify.send_mail(smtp, subject=subject, html_body=html_body, image=image, recipients=recipients)
     except Exception as e:
         # 已经画好图、拼好信了，发送失败只记账，别把整次执行标成 error
         logger.exception(f"任务 {job.name} 邮件发送失败: {e}")
@@ -126,4 +130,4 @@ def _maybe_notify(
 
     if result.signal != "NONE":
         store.mark_signal_sent(job.id, result.signal, result.bar_date, result.price)
-    return True, f"已发送邮件至 {', '.join(smtp.recipients)}"
+    return True, f"已发送邮件至 {', '.join(recipients)}"

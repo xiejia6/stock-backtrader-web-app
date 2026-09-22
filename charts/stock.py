@@ -127,7 +127,7 @@ def draw_pro_kline(df: pd.DataFrame) -> Grid:
         Bar()
         .add_xaxis(xaxis_data=x_data)
         .add_yaxis(
-            series_name="Volume",
+            series_name="成交量",
             y_axis=y_vol,
             xaxis_index=1,
             yaxis_index=1,

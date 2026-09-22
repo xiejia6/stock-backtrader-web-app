@@ -22,6 +22,32 @@ METRIC_LABELS = {
 
 LABELS = {**PARAM_LABELS, **METRIC_LABELS}
 
+# 策略名与行情选项的中文展示名。这些值是回测和取数的**入参**（config/strategy.yaml
+# 的键要拼成 MaStrategy 类名，period/adjust 直接透传给 akshare），所以只能在展示层
+# 映射，不能改值本身：下拉框配 st.selectbox(..., format_func=...) 用它。
+STRATEGY_LABELS = {
+    "Ma": "单均线",
+    "MaCross": "双均线交叉",
+}
+
+PERIOD_LABELS = {
+    "daily": "日线",
+    "weekly": "周线",
+    "monthly": "月线",
+}
+
+ADJUST_LABELS = {
+    "qfq": "前复权",
+    "hfq": "后复权",
+    "": "不复权",
+}
+
+
+def strategy_name(name: str) -> str:
+    """策略的中文展示名，未收录时原样返回"""
+    return STRATEGY_LABELS.get(name, name)
+
+
 # 结果表末尾指标列的个数。processing.py 按列位置切分参数列/指标列，
 # 这里从 METRIC_LABELS 派生，避免加了指标却忘了同步硬编码的 3。
 N_METRICS = len(METRIC_LABELS)

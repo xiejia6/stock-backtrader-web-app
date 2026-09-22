@@ -34,6 +34,7 @@ JOB_FIELDS = (
     "params",
     "cron",
     "notify_mode",
+    "recipients",
     "lookback_days",
 )
 
@@ -49,6 +50,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     params          TEXT    NOT NULL,
     cron            TEXT    NOT NULL,
     notify_mode     TEXT    NOT NULL,
+    recipients      TEXT    NOT NULL DEFAULT '[]',
     lookback_days   INTEGER NOT NULL,
     created_at      TEXT    NOT NULL,
     updated_at      TEXT    NOT NULL
@@ -89,6 +91,13 @@ CREATE TABLE IF NOT EXISTS settings (
 
 SMTP_KEY = "smtp"
 
+# 建表之后才加的列：老库必须显式 ALTER TABLE 补上。
+# CREATE TABLE IF NOT EXISTS 只在表不存在时动手，已有的表不会因为 SCHEMA 里
+# 多了一列就多出这一列，所以迁移得单独做一趟。
+ADDED_COLUMNS = {
+    "recipients": "TEXT NOT NULL DEFAULT '[]'",
+}
+
 
 _initialized: Set[Path] = set()
 
@@ -104,6 +113,10 @@ def _ensure_schema(conn: sqlite3.Connection, path: Path) -> None:
     if path in _initialized:
         return
     conn.executescript(SCHEMA)
+    for column, ddl in ADDED_COLUMNS.items():
+        if column not in {row["name"] for row in conn.execute("PRAGMA table_info(jobs)")}:
+            conn.execute(f"ALTER TABLE jobs ADD COLUMN {column} {ddl}")
+            logger.info(f"监控库已补列: jobs.{column}")
     _initialized.add(path)
 
 
@@ -153,6 +166,7 @@ def _row_to_job(row: sqlite3.Row) -> JobConfig:
         params=json.loads(row["params"]),
         cron=row["cron"],
         notify_mode=row["notify_mode"],
+        recipients=json.loads(row["recipients"] or "[]"),
         lookback_days=row["lookback_days"],
     )
 
@@ -202,6 +216,7 @@ def save_job(job: JobConfig) -> int:
         json.dumps(job.params, ensure_ascii=False),
         job.cron,
         job.notify_mode,
+        json.dumps(job.recipients, ensure_ascii=False),
         job.lookback_days,
     )
 

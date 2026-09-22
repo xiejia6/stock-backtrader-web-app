@@ -13,7 +13,7 @@
 - **结果可视化** - 使用Pyecharts生成专业图表展示
 - **交互界面** - 基于Streamlit构建友好的Web操作环境
 - **定时监控** - 按cron表达式定时对固定股票跑定参策略，判断当前是否达到买卖点
-- **邮件通知** - 达到买卖点时发送含策略结果、走势图与目标买卖价的邮件
+- **邮件通知** - 达到买卖点时发送含策略结果、走势图与目标买卖价的邮件，收件人可按任务分别配置
 - **容器部署** - Docker一条命令起服务，任务配置与执行记录随数据卷持久化
 
 ## 技术架构
@@ -35,6 +35,12 @@
 
 ```bash
 pip install -r requirements.txt
+```
+
+如果还要跑代码检查（pre-commit），装开发依赖那份 —— 它在运行时依赖之上多了`pre-commit`：
+
+```bash
+pip install -r requirements-dev.txt
 ```
 
 ### 启动应用
@@ -74,6 +80,21 @@ docker compose logs -f
 | `TZ=Asia/Shanghai` | 容器时区，cron按此时区解释 |
 | `SMTP_PASSWORD` | SMTP密码/授权码。建议在同目录建`.env`写入，这样密码不必落到数据库里 |
 
+构建相关的几个细节：
+
+- **两段式构建**。依赖装在带编译器的builder阶段，运行时镜像只拷贝`/opt/venv`。
+  基础镜像`slim`里没有gcc，而AkShare的依赖树大半没锁版本（lxml、aiohttp），
+  只要有一个包当天只发了源码包，单段构建就会卡在`gcc: not found`上。
+- **默认走国内镜像源**（阿里apt + 清华pip）。网络在墙外的话在`docker-compose.yml`的
+  `build.args`里把`APT_MIRROR`/`PIP_INDEX`换成官方源，或直接注释掉这两行。
+- **容器里以非root的`appuser`(uid 1000)运行**。Linux宿主机上要保证挂载目录能被它写：
+
+  ```bash
+  mkdir -p data logs && sudo chown -R 1000:1000 data logs
+  ```
+
+  Windows / Docker Desktop 上不涉及（bind mount不看宿主属主）。
+
 > 已知限制：镜像基于`python:3.14-slim`，只能构建**amd64**架构。AkShare在Linux上依赖
 > `py-mini-racer`，而它只发布了`manylinux1_x86_64`的wheel，ARM上装不起来。
 
@@ -86,6 +107,9 @@ python -m unittest tests.MaStrategyTest
 
 # 定时监控模块（用合成行情，不联网）
 python -m unittest tests.monitor_test
+
+# 取数重试/超时、收件人解析、老库补列（把akshare和sleep都换成假的，不联网）
+python -m unittest tests.data_test
 ```
 
 ## 支持的策略
@@ -117,6 +141,45 @@ python -m unittest tests.monitor_test
 | **commission fee** | 交易佣金比例 |
 | **stake** | 每次交易股数 |
 
+## 界面与默认值
+
+打开页面就会用 **000001（平安银行）+ 近三年** 拉一次行情，省得每次先填参数。
+想换成别的股票，改左侧「数据源配置」里的代码即可，日期也跟着默认成近三年。
+
+界面上能看到的都是中文，但**内部的数据值保持英文**（`daily`/`qfq`/`Ma`）：
+这些值要传给AkShare、要拼成`MaStrategy`这样的类名，翻译了就会报错。
+所以周期、复权、策略这类下拉用的是`format_func` —— 只换显示的文字，返回值不变。
+
+## 行情接口与常见报错
+
+### `ConnectionError: ('Connection aborted.', RemoteDisconnected(...))`
+
+取数时偶尔会撞上这个。**跟收盘没有关系**：收盘只影响返回的数据更不更新，
+连接本身照样建得起来，接口在收盘后是正常服务的。
+
+`RemoteDisconnected('Remote end closed connection without response')`的字面意思是
+**对端在发出任何HTTP响应之前就把TCP连接关了**。常见原因是接口侧限流（请求太密被掐）、
+服务端节点被摘掉、接口自身瞬时故障，或中间网络设备切连接。单发一枪很容易正好撞上。
+
+项目里对此做了两层处理：
+
+- **重试**：见`utils/data.py`的`FETCH_ATTEMPTS`/`FETCH_BACKOFF`，默认失败后等1.5s、3s再试，
+  共3次。退避是递增的，不是固定间隔猛敲接口。只有连接类和解析类异常会重试，
+  `KeyError`这种（比如接口改了列名）立刻抛出 —— 重试三次只是把同一个错误拖慢三倍。
+- **超时**：`AkshareParams.timeout`默认10秒。AkShare自己的默认是`None`，而`requests`
+  收到`None`会一直等下去，一次卡住的连接就能把调度器的工作线程永久钉住。
+
+重试到顶仍失败会抛出异常，页面上显示成一句看得懂的提示，而不是Streamlit的traceback。
+
+> 重试必须放在`utils/data.py`里，不能放在页面上：`utils.processing.gen_stock_df`是
+> `@st.cache_data`包起来的，缓存会把外面那层重试挡住。
+
+### `no such table: jobs`
+
+只可能出现在升级到定时监控之前的旧库上，现在建表兜在`monitor/store.py`的`connect()`里，
+读到库的第一条路就会补上表结构，不依赖页面加载顺序。后加的列（如`recipients`）走
+`ADDED_COLUMNS`里的`ALTER TABLE`补齐 —— `CREATE TABLE IF NOT EXISTS`不会给已存在的表加列。
+
 ## 定时监控
 
 回测页回答的是"这套参数过去表现如何"，定时监控回答的是"**现在**该不该动手"。
@@ -134,7 +197,11 @@ python -m unittest tests.monitor_test
 | **触发时间** | 5段式cron（分 时 日 月 周），按`Asia/Shanghai`解释；下拉里有几个常用预设，选「自定义」直接改表达式 |
 | **发信时机** | `signal`：只在出现新买卖信号时发（默认）；`always`：每次执行都发，相当于日报 |
 | **回看天数** | 喂给回测的历史长度，默认 500 天 |
+| **收件地址** | 这个任务的通知发给谁，多个用逗号分隔（中英文逗号都认）。**留空则用「邮件设置」里的默认收件人** |
 | **策略参数** | 跟着所选策略变，填的是定参 |
+
+收件人跟着任务走而不是全局一个：不同股票的通知常常要给不同的人，而发件账号是全局的。
+老任务不用逐个补配置 —— 没填就回退到全局默认。
 
 保存后立即生效，不用重启。启用/停用、编辑、删除都在任务列表下面；删除会连带清掉它的执行记录和信号台账。
 
@@ -171,12 +238,19 @@ python -m unittest tests.monitor_test
 
 | 配置项 | 说明 |
 |------|------|
+| **邮箱服务商** | 下拉预设，选中后自动填好服务器和端口；用别的服务商选「自定义」 |
 | **SMTP服务器 / 端口 / SSL** | 如 `smtp.qq.com:465` 勾选SSL；`587` 端口走 STARTTLS 则不勾 |
 | **登录用户名 / 密码** | 密码优先读环境变量 `SMTP_PASSWORD`，容器部署时用它注入更安全 |
 | **发件地址** | 留空则用登录用户名 |
-| **收件地址** | 多个用英文逗号分隔 |
+| **默认收件地址** | 任务没配收件人时用这里；只在页面里判断「能不能发测试邮件」时算数 |
 
 页面里的「发送测试邮件」会带一张小图，用来验证内嵌图片这条链路 —— 邮件里最容易出问题的就是它。
+
+> **没有公用的发件服务**：发信必须有一个自己的SMTP出口，两类可选。
+> 一是拿自己的邮箱，QQ/163等要在网页端开启SMTP服务并生成**授权码**（不是登录密码，
+> 填登录密码会认证失败）；二是用事务性邮件服务商（SendGrid、阿里云邮件推送等）给的
+> SMTP端点，好处是发信量和送达率有保障，但要单独注册并按量计费。
+> 本项目的定位是发给自己，前者就够，也是预设下拉里那几项。
 
 ### 执行历史
 

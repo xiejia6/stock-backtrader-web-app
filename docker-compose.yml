@@ -1,6 +1,11 @@
 services:
   stock-monitor:
-    build: .
+    build:
+      context: .
+      args:
+        # 国内镜像源（默认）。网络在墙外就把这两行注释掉，退回官方源
+        APT_MIRROR: mirrors.aliyun.com
+        PIP_INDEX: https://pypi.tuna.tsinghua.edu.cn/simple
     image: stock-backtrader-web-app:latest
     container_name: stock-monitor
     restart: unless-stopped
@@ -14,5 +19,8 @@ services:
       # 用法：在同目录建 .env 文件写 SMTP_PASSWORD=xxx，或在 shell 里 export。
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
     volumes:
+      # 容器里以非 root 的 appuser(uid 1000) 运行，宿主目录要能被它写：
+      #   mkdir -p data logs && sudo chown -R 1000:1000 data logs
+      # Windows / Docker Desktop 上不用管（bind mount 不看宿主属主）
       - ./data:/app/data
       - ./logs:/app/logs
