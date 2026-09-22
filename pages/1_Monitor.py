@@ -388,11 +388,6 @@ def smtp_preset_of(host: str) -> str:
 def render_smtp_tab() -> None:
     """SMTP 配置与测试发信"""
     smtp = store.load_smtp()
-    st.caption(
-        "发件用的是某个具体的邮箱账号，没有「公用发件通道」这回事 —— 免费开放的中继早被垃圾邮件"
-        "用滥、全给封了。最省事的是拿自己已有的邮箱开 SMTP（QQ/163 等要给的是授权码，不是登录密码）。"
-    )
-    st.caption("密码优先读环境变量 `SMTP_PASSWORD`：容器部署时用它注入，就不必把密码落到 SQLite 里。")
 
     # 选预设只改下面几个输入框的初始值，不改已保存的配置；不改的话按自定义手填
     preset_label = st.selectbox(
@@ -437,7 +432,6 @@ def render_smtp_tab() -> None:
 
     st.divider()
     st.subheader("发送测试邮件")
-    st.caption("会带一张小图，用来验证内嵌图片（cid）这条链路 —— 邮件里最容易出问题的就是它。")
     test_to = st.text_input("测试收件地址", value=", ".join(smtp.recipients), help="留空则用上面配置的默认收件地址")
     if st.button("发送测试邮件"):
         target = SmtpConfig(**{**smtp.model_dump(), "recipients": parse_recipients(test_to) or smtp.recipients})
@@ -495,17 +489,10 @@ def render_runs_tab() -> None:
         use_container_width=True,
         hide_index=True,
     )
-    st.caption(
-        "同一个（任务, 信号, 信号日）只会发一次邮件：容器重启补跑、或重复点「立即运行」撞上同一个信号时会被跳过。"
-    )
 
 
 def main() -> None:
     st.title("定时监控")
-    st.caption(
-        "到点拉一次行情，用整段历史跑一遍定参回测，看最后一根 bar 上策略会不会动手 —— "
-        "是买卖点就发邮件，附图、指标依据和历史买卖点。"
-    )
 
     if flash := st.session_state.pop("flash", None):
         st.success(flash)

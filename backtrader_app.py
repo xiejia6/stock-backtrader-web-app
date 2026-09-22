@@ -22,7 +22,7 @@ def main():
     ak_params = akshare_selector_ui()
     bt_params = backtrader_selector_ui()
     if not ak_params.symbol:
-        st.info("在左侧「数据源配置」里填一个 6 位股票代码（如 000001），这里会显示行情和回测结果。")
+        st.info("在左侧「数据源配置」里填一个 6 位股票代码（如 000001）。")
         return
 
     try:
@@ -31,8 +31,7 @@ def main():
         # 取数是纯网络调用，超时/连接被掐断都往这里冒。以前会直接弹 Streamlit 的
         # traceback 页面，现在换成看得懂的提示 —— 见 utils/data.py 里的重试与超时。
         logger.exception(f"取数失败: {e}")
-        st.error(f"取行情失败：{type(e).__name__}: {e}")
-        st.caption("一般是行情接口瞬时限流或网络抖动，等几秒再试；重试仍失败可以换股票或改时间段。")
+        st.error(f"取行情失败：{type(e).__name__}: {e}。等几秒再试，仍失败可以换代码或改时间段。")
         return
 
     if stock_df.empty:
