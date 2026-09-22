@@ -6,6 +6,7 @@ import backtrader.analyzers as btanalyzers
 import pandas as pd
 import streamlit as st
 
+from .feeds import FastPandasData
 from .logs import logger
 from .schemas import AkshareParams, BacktraderParams, StrategyBase
 
@@ -47,10 +48,12 @@ def run_backtrader(stock_df: pd.DataFrame, strategy: StrategyBase, bt_params: Ba
     stock_df.index = pd.to_datetime(stock_df["date"])
 
     # 创建数据源
-    data = bt.feeds.PandasData(dataname=stock_df, fromdate=bt_params.start_date, todate=bt_params.end_date)
+    data = FastPandasData(dataname=stock_df, fromdate=bt_params.start_date, todate=bt_params.end_date)
 
     # 初始化回测引擎
-    cerebro = bt.Cerebro()
+    # stdstats=False 关掉默认的 Broker/Trades/BuySell 三个 observer：本应用只取
+    # analyzer 的结果，不调 cerebro.plot()，这些 observer 每根 bar 都要跑一遍。
+    cerebro = bt.Cerebro(stdstats=False)
     cerebro.adddata(data)
     cerebro.broker.setcash(bt_params.start_cash)
     cerebro.broker.setcommission(commission=bt_params.commission_fee)

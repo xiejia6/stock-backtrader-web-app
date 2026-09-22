@@ -27,7 +27,9 @@ class MaCrossStrategy(BaseStrategy):
 
     def next(self) -> None:
         # Simply log the closing price of the series from the reference
-        self.log(f"Close, {self.dataclose[0]:.2f}")
+        # log() 内部才判断 printlog，但 f-string 由调用方先求值，每根 bar 都会白拼一次
+        if self.params.printlog:
+            self.log(f"Close, {self.dataclose[0]:.2f}")
 
         # Check if an order is pending ... if yes, we cannot send a 2nd one
         if self.order:
