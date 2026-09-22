@@ -22,7 +22,7 @@ def main():
     ak_params = akshare_selector_ui()
     bt_params = backtrader_selector_ui()
     if not ak_params.symbol:
-        st.info("在左侧「数据源配置」里填一个 6 位股票代码（如 000001）。")
+        st.info("在左侧「数据源配置」里填一个 6 位代码（股票如 000001，沪市 ETF 如 515080）。")
         return
 
     try:

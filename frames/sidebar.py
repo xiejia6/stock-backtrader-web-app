@@ -31,7 +31,11 @@ def akshare_selector_ui() -> AkshareParams:
     :return: AkshareParams
     """
     st.sidebar.markdown("# 数据源配置")
-    symbol = st.sidebar.text_input("股票代码", value=DEFAULT_SYMBOL, help="6 位 A 股代码，如 600519")
+    symbol = st.sidebar.text_input(
+        "股票代码",
+        value=DEFAULT_SYMBOL,
+        help="6 位代码：股票如 600519 / 000001，沪市 ETF 如 515080 / 510300（5 开头会自动换接口）",
+    )
     # format_func 只改下拉里显示的文字，返回的仍是 daily / weekly / monthly，
     # 这几个值要原样透传给 akshare，不能翻译
     period = st.sidebar.selectbox(

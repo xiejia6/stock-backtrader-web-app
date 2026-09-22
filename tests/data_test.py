@@ -4,6 +4,7 @@
 什么时候放弃、哪些错不该重试"，真实行情做不到确定性。
 """
 
+import datetime
 import json
 import re
 import sqlite3
@@ -24,20 +25,30 @@ class FakeAkshare:
 
     outcomes 里最后一项会被重复使用，所以 ["报错"] 就是"一直报错"，
     ["报错", "报错", df] 是"错两次再成功"。
+
+    两个接口都实现了：分流逻辑本身也是被测对象，只桩一个就断言不了走的是哪条路。
     """
 
     def __init__(self, outcomes: list):
         self.outcomes = list(outcomes)
         self.calls = 0
+        self.method: str = ""  # 最后调用的接口名
         self.kwargs: dict = {}
 
-    def stock_zh_a_hist(self, **kwargs):
+    def _respond(self, name: str, kwargs: dict):
         self.calls += 1
+        self.method = name
         self.kwargs = kwargs
         outcome = self.outcomes[0] if len(self.outcomes) == 1 else self.outcomes.pop(0)
         if isinstance(outcome, Exception):
             raise outcome
         return outcome
+
+    def stock_zh_a_hist(self, **kwargs):
+        return self._respond("stock_zh_a_hist", kwargs)
+
+    def fund_etf_hist_em(self, **kwargs):
+        return self._respond("fund_etf_hist_em", kwargs)
 
 
 class FakeTime:
@@ -50,8 +61,8 @@ class FakeTime:
         self.slept.append(seconds)
 
 
-def make_params() -> AkshareParams:
-    return AkshareParams(symbol="000001", period="daily", start_date="20230101", end_date="20251231", adjust="qfq")
+def make_params(symbol: str = "000001") -> AkshareParams:
+    return AkshareParams(symbol=symbol, period="daily", start_date="20230101", end_date="20251231", adjust="qfq")
 
 
 def make_raw_df() -> pd.DataFrame:
@@ -167,6 +178,65 @@ class FetchRetryTest(unittest.TestCase):
 
         self.assertEqual(list(df.columns), ["date", "open", "close", "high", "low", "volume"])
         self.assertIsInstance(df.index, pd.DatetimeIndex)
+
+
+class FetcherRoutingTest(unittest.TestCase):
+    """股票和沪市基金走不同接口"""
+
+    def setUp(self):
+        self._original_ak = data.ak
+        self._original_time = data.time
+        data.time = FakeTime()
+
+    def tearDown(self):
+        data.ak = self._original_ak
+        data.time = self._original_time
+
+    def fetch(self, symbol: str):
+        fake = FakeAkshare([make_raw_df()])
+        data.ak = fake
+        return fake, data.fetch_stock_df(make_params(symbol))
+
+    def test_shanghai_fund_uses_fund_endpoint(self):
+        """515080 这类沪市 ETF 必须走 fund_etf_hist_em
+
+        走 stock_zh_a_hist 的话市场号按 `startswith("6")` 算成深市，
+        secid 拼出 0.515080（不存在），接口正常返回但 klines 为空 ——
+        表现就是"这只 ETF 没数据"。
+        """
+        fake, df = self.fetch("515080")
+
+        self.assertEqual(fake.method, "fund_etf_hist_em")
+        self.assertEqual(len(df), 2)
+
+    def test_fund_endpoint_gets_no_timeout(self):
+        """fund_etf_hist_em 没有 timeout 形参，多传一个直接 TypeError
+
+        它的超时是源码里写死的 15 秒，不需要外部传。
+        """
+        fake, _ = self.fetch("515080")
+
+        self.assertNotIn("timeout", fake.kwargs)
+        self.assertEqual(fake.kwargs["symbol"], "515080")
+
+    def test_stock_still_uses_stock_endpoint_with_timeout(self):
+        """股票那条路不能被这次改动带偏"""
+        fake, _ = self.fetch("600519")
+
+        self.assertEqual(fake.method, "stock_zh_a_hist")
+        self.assertEqual(fake.kwargs["timeout"], 10.0)
+
+    def test_shenzhen_fund_stays_on_stock_endpoint(self):
+        """深市基金（15xxxx）在 stock 接口上市场号本来就对，不该被顺手套走"""
+        fake, _ = self.fetch("159915")
+
+        self.assertEqual(fake.method, "stock_zh_a_hist")
+
+    def test_date_column_normalized_to_date(self):
+        """两个接口的日期类型不同，出口统一成 date，下游不必猜是哪条路"""
+        _, df = self.fetch("515080")
+
+        self.assertIsInstance(df["日期"].iloc[0], datetime.date)
 
 
 class RecipientsTest(unittest.TestCase):

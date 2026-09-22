@@ -44,8 +44,33 @@ RETRYABLE_ERRORS = (
 )
 
 
+def _resolve_fetcher(ak_params: AkshareParams):
+    """按代码挑接口，并备好各自的参数
+
+    沪市基金（ETF/LOF/货币/黄金）必须走 fund_etf_hist_em：stock_zh_a_hist 内部的市场号是
+        market_code = 1 if symbol.startswith("6") else 0
+    只认 6 开头的沪市，5 开头的沪市基金会被当成深市，secid 拼成 0.515080（不存在）。
+    接口此时正常返回，只是 klines 为空 —— 表现就是「这只 ETF 没数据」。
+    A 股没有 5 开头的代码（沪市 6xx、深市 0xx/3xx、北交所 4xx/8xx），所以按首字符分流是安全的。
+
+    反过来的坑也记一下：别拿 fund_etf_hist_em 兜底重试股票代码。它查不到时会退到
+    market_code=1，000001 会被解析成上证指数而不是平安银行 —— 拿到的是另一个标的，
+    而且非空，比返回空表更危险。
+
+    timeout 只有 stock_zh_a_hist 认；fund_etf_hist_em 没这个形参，多传一个直接 TypeError。
+    后者的超时是源码里写死的 15 秒，不需要也不接受外部传入。
+    """
+    params = ak_params.model_dump()
+    if ak_params.symbol.startswith("5"):
+        params.pop("timeout")
+        return ak.fund_etf_hist_em, params
+    return ak.stock_zh_a_hist, params
+
+
 def fetch_stock_df(ak_params: AkshareParams) -> pd.DataFrame:
-    """从 akshare 拉取股票历史行情（不带缓存，带重试）
+    """从 akshare 拉取历史行情（不带缓存，带重试）
+
+    股票和沪市基金（ETF）都从这里走，按代码自动选接口，见 _resolve_fetcher。
 
     Args:
         ak_params (AkshareParams): akshare 参数
@@ -60,9 +85,10 @@ def fetch_stock_df(ak_params: AkshareParams) -> pd.DataFrame:
         重试必须放在这一层。utils.processing.gen_stock_df 是 @st.cache_data 包起来的，
         放在它外面（页面里）的重试会被缓存挡住，第二次点根本不会执行。
     """
+    fetch, kwargs = _resolve_fetcher(ak_params)
     for attempt in range(1, FETCH_ATTEMPTS + 1):
         try:
-            df = ak.stock_zh_a_hist(**ak_params.model_dump())
+            df = fetch(**kwargs)
             break
         except RETRYABLE_ERRORS as e:
             if attempt == FETCH_ATTEMPTS:
@@ -77,7 +103,11 @@ def fetch_stock_df(ak_params: AkshareParams) -> pd.DataFrame:
     if df.empty:
         return pd.DataFrame()
     # 显式 copy：draw_pro_kline 会往这个 DataFrame 上写 index / rise 列
-    return df[list(BT_COLUMNS)].copy()
+    result = df[list(BT_COLUMNS)].copy()
+    # 两个接口的日期类型不一样：stock_zh_a_hist 给 datetime.date，fund_etf_hist_em 给字符串。
+    # 统一成 date，下游就不必猜数据是从哪条路取来的。
+    result["日期"] = pd.to_datetime(result["日期"]).dt.date
+    return result
 
 
 def to_backtrader_df(stock_df: pd.DataFrame) -> pd.DataFrame:

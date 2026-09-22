@@ -191,7 +191,7 @@ def render_job_form(job: Optional[JobConfig], nonce: int) -> None:
                 "股票代码",
                 value=job.symbol if editing else "",
                 key=widget_key("symbol", target, nonce),
-                help="6 位 A 股代码，如 600519",
+                help="6 位代码：股票如 600519，沪市 ETF 如 515080",
             )
         with col2:
             period = st.selectbox(
