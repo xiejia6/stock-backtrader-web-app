@@ -3,6 +3,7 @@ from streamlit_echarts import st_pyecharts
 
 from charts import draw_pro_kline, draw_result_bar
 from frames import akshare_selector_ui, backtrader_selector_ui, params_selector_ui
+from utils.labels import METRIC_PRECISION, N_METRICS, display_name
 from utils.load import load_strategy
 from utils.logs import logger
 from utils.processing import gen_stock_df, run_backtrader
@@ -42,7 +43,15 @@ def main():
             )
             strategy = StrategyBase(name=name, params=params)
             par_df = run_backtrader(stock_df, strategy, bt_params)
-            st.dataframe(par_df.style.highlight_max(subset=par_df.columns[-3:]))
+            par_df_display = par_df.rename(columns=display_name)
+            metric_cols = par_df_display.columns[-N_METRICS:]
+            # 标的涨幅对所有参数组合都相同，highlight_max 会把整列点亮，没有信息量
+            highlight_cols = metric_cols.drop(display_name("benchmark"))
+            st.dataframe(
+                par_df_display.style.format(f"{{:.{METRIC_PRECISION}f}}", subset=metric_cols).highlight_max(
+                    subset=highlight_cols
+                )
+            )
             bar = draw_result_bar(par_df)
             st_pyecharts(bar, height="500px")
 

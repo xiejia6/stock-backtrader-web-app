@@ -47,6 +47,15 @@ def run_backtrader(stock_df: pd.DataFrame, strategy: StrategyBase, bt_params: Ba
     # 设置日期索引
     stock_df.index = pd.to_datetime(stock_df["date"])
 
+    # 基准：回测区间内标的自身的涨幅。
+    # account 收益率（rnorm100）是按总资产算的，而 FixedSize 只动用一小部分资金，
+    # 两者并排才看得出策略表现被闲置资金稀释了多少。
+    # 注意要按 backtrader 的 fromdate/todate 裁剪，否则基准跟账户收益不在同一区间。
+    window = stock_df.loc[
+        (stock_df.index >= pd.Timestamp(bt_params.start_date)) & (stock_df.index <= pd.Timestamp(bt_params.end_date))
+    ]
+    benchmark = (window["close"].iloc[-1] / window["close"].iloc[0] - 1) * 100 if len(window) > 1 else float("nan")
+
     # 创建数据源
     data = FastPandasData(dataname=stock_df, fromdate=bt_params.start_date, todate=bt_params.end_date)
 
@@ -91,6 +100,7 @@ def run_backtrader(stock_df: pd.DataFrame, strategy: StrategyBase, bt_params: Ba
         par.extend(
             [
                 x[0].analyzers.returns.get_analysis()["rnorm100"],
+                benchmark,
                 x[0].analyzers.drawdown.get_analysis()["max"]["drawdown"],
                 x[0].analyzers.sharpe.get_analysis()["sharperatio"],
             ]
@@ -99,6 +109,6 @@ def run_backtrader(stock_df: pd.DataFrame, strategy: StrategyBase, bt_params: Ba
 
     # 创建结果数据框
     columns = list(strategy.params.keys())
-    columns.extend(["return", "dd", "sharpe"])
+    columns.extend(["return", "benchmark", "dd", "sharpe"])
     par_df = pd.DataFrame(par_list, columns=columns)
     return par_df
