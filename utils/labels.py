@@ -1,7 +1,7 @@
 """展示层的中文标签映射
 
 内部 DataFrame 的列名保持英文（策略参数名 / 指标名），只在展示时做映射。
-run_backtrader 与 draw_result_bar 都是按列位置切分参数列和指标列的
+run_backtrader 与 draw_result_line 都是按列位置切分参数列和指标列的
 （见 charts/results.py 的 n_scors），因此不要改动列名本身。
 """
 
@@ -16,7 +16,6 @@ METRIC_LABELS = {
     # 不是区间总收益；最大值由 DrawDown 分析器给出（drawdown.py:103）。
     # 三者单位不同，不要在展示层做换算，否则会出现 100 倍误差。
     "return": "年化收益率(%)",
-    "benchmark": "标的涨幅(%)",
     "dd": "最大回撤(%)",
     "sharpe": "夏普比率",
 }
