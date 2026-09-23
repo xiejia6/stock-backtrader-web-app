@@ -7,9 +7,8 @@ pandas==2.3.3
 pydantic==2.13.4
 pyecharts==2.0.8
 PyYAML==6.0.3
-# 直接用到 requests：utils/data.py 靠它区分"网络坏了"和"这个代码没数据"。
-# 它本来就是 akshare 的依赖，这里显式写出来是因为 akshare 哪天不依赖它了，
-# 我们的 except requests.exceptions.RequestException 会直接崩掉。
+# 取数就是自己打的 requests.get（utils/data.py），不是从 akshare 里顺带捎来的：
+# 靠它区分"网络坏了"（连不上/被掐断）和"这个代码没数据"（接口正常返回、klines 为空）。
 requests==2.32.5
 streamlit==1.44.1
 streamlit_echarts==0.4.0

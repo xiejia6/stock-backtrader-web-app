@@ -10,7 +10,7 @@ from typing import Dict, Optional, Tuple
 import pandas as pd
 
 from charts.email_chart import render_signal_chart
-from utils.data import fetch_stock_df, to_backtrader_df
+from utils.data import fetch_market_data, to_backtrader_df
 from utils.logs import logger
 
 from . import notify, store
@@ -88,7 +88,7 @@ def _alert_failure(
     收件人用 SmtpConfig.recipients（全局默认收件地址）而不是 job.recipients：
     任务自己那份配置正是可能坏掉的东西，预警不能再依赖它。
 
-    连续同一种异常只发第一封 —— 接口被限流时每个 cron tick 都会失败，一封封发出去
+    连续同一种异常只发第一封 —— 接口整段时间不通时每个 cron tick 都会失败，一封封发出去
     只会把收件箱刷满。判据是上一条执行记录的异常类型：类型变了、或者中间成功过一次，
     都会重新发。
 
@@ -143,11 +143,11 @@ def judge(job: JobConfig) -> Tuple[pd.DataFrame, SignalResult]:
     start = end - timedelta(days=job.lookback_days)
     ak_params = job.to_akshare(start.strftime("%Y%m%d"), end.strftime("%Y%m%d"))
 
-    raw_df = fetch_stock_df(ak_params)
-    if raw_df.empty:
+    market = fetch_market_data(ak_params)
+    if market.df.empty:
         raise RuntimeError(f"{job.symbol} 未取到行情数据，检查代码是否正确或是否已退市")
 
-    stock_df = to_backtrader_df(raw_df)
+    stock_df = to_backtrader_df(market.df)
     return stock_df, detect_signal(stock_df, job.strategy, job.params)
 
 

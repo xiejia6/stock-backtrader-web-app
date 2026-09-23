@@ -424,7 +424,7 @@ class FailureAlertTest(unittest.TestCase):
         self.assertNotIn("已尝试", body)
 
     def test_same_error_alerts_once(self):
-        """接口被限流时每个 tick 都失败，同一种异常只发第一封"""
+        """接口整段时间不通时每个 tick 都失败，同一种异常只发第一封"""
         self.fail_with(requests.exceptions.ConnectionError("x"))
         second = self.fail_with(requests.exceptions.ConnectionError("x"))
 

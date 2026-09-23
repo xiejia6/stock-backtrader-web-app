@@ -1,7 +1,7 @@
-"""行情取数的重试与超时，以及后加的列在老库上的迁移
+"""行情取数的重试、secid 规则与超时，以及后加的列在老库上的迁移
 
-不联网：把 akshare 和 time.sleep 都换成假的，断言的是"失败后重试几次、
-什么时候放弃、哪些错不该重试"，真实行情做不到确定性。
+不联网：把 requests 和 time.sleep 都换成假的，断言的是"失败后重试几次、什么时候
+放弃、哪些错不该重试、请求的 secid 拼成什么"，真实行情做不到确定性。
 """
 
 import datetime
@@ -19,36 +19,51 @@ from monitor import store
 from utils import data
 from utils.schemas import AkshareParams
 
+# 接口实际返回的一行长什么样：11 个字段，逗号隔开（见 data.KLINE_ALL_FIELDS）
+KLINE_ROWS = [
+    "2024-01-02,10.0,10.5,10.6,9.9,1000,1000000,1.0,1.2,0.1,0.5",
+    "2024-01-03,10.5,10.8,10.9,10.4,1200,1200000,1.1,1.3,0.2,0.6",
+]
 
-class FakeAkshare:
-    """按脚本依次返回或抛出的假 akshare
 
-    outcomes 里最后一项会被重复使用，所以 ["报错"] 就是"一直报错"，
-    ["报错", "报错", df] 是"错两次再成功"。
+class FakeResponse:
+    """假响应。payload 是 Exception 时 .json() 就抛它（错误页就是这样）"""
 
-    两个接口都实现了：分流逻辑本身也是被测对象，只桩一个就断言不了走的是哪条路。
+    def __init__(self, payload):
+        self.payload = payload
+
+    def json(self):
+        if isinstance(self.payload, Exception):
+            raise self.payload
+        return self.payload
+
+
+class FakeRequests:
+    """按脚本依次返回或抛出的假 requests
+
+    outcomes 里最后一项会被重复使用，所以 [报错] 就是"一直报错"，
+    [报错, 报错, 响应] 是"错两次再成功"。
+
+    顺手记下每次请求的参数：secid 拼得对不对、超时有没有真的传下去，
+    都是被测对象。
     """
 
     def __init__(self, outcomes: list):
         self.outcomes = list(outcomes)
         self.calls = 0
-        self.method: str = ""  # 最后调用的接口名
-        self.kwargs: dict = {}
+        self.url: str = ""
+        self.params: dict = {}
+        self.timeout = None
 
-    def _respond(self, name: str, kwargs: dict):
+    def get(self, url, params=None, timeout=None):
         self.calls += 1
-        self.method = name
-        self.kwargs = kwargs
+        self.url = url
+        self.params = params or {}
+        self.timeout = timeout
         outcome = self.outcomes[0] if len(self.outcomes) == 1 else self.outcomes.pop(0)
         if isinstance(outcome, Exception):
             raise outcome
         return outcome
-
-    def stock_zh_a_hist(self, **kwargs):
-        return self._respond("stock_zh_a_hist", kwargs)
-
-    def fund_etf_hist_em(self, **kwargs):
-        return self._respond("fund_etf_hist_em", kwargs)
 
 
 class FakeTime:
@@ -65,18 +80,16 @@ def make_params(symbol: str = "000001") -> AkshareParams:
     return AkshareParams(symbol=symbol, period="daily", start_date="20230101", end_date="20251231", adjust="qfq")
 
 
-def make_raw_df() -> pd.DataFrame:
-    """akshare 那种中文列名的行情"""
-    return pd.DataFrame(
-        {
-            "日期": ["2024-01-02", "2024-01-03"],
-            "开盘": [10.0, 10.5],
-            "收盘": [10.5, 10.8],
-            "最高": [10.6, 10.9],
-            "最低": [9.9, 10.4],
-            "成交量": [1000.0, 1200.0],
-        }
+def kline_payload(name: str = "平安银行", klines: list = None) -> FakeResponse:
+    """接口正常返回的样子"""
+    return FakeResponse(
+        {"rc": 0, "data": {"code": "000001", "name": name, "klines": KLINE_ROWS if klines is None else klines}}
     )
+
+
+def no_data_payload() -> FakeResponse:
+    """代码不存在时接口返回的样子（data 是 null）"""
+    return FakeResponse({"rc": 0, "data": None})
 
 
 def remote_disconnected() -> Exception:
@@ -87,36 +100,37 @@ def remote_disconnected() -> Exception:
 
 
 class FetchRetryTest(unittest.TestCase):
-    """fetch_stock_df 的重试行为"""
+    """fetch_market_data 的重试行为"""
 
     def setUp(self):
-        self._original_ak = data.ak
+        self._original_requests = data.requests
         self._original_time = data.time
         self.fake_time = FakeTime()
         data.time = self.fake_time
 
     def tearDown(self):
-        data.ak = self._original_ak
+        data.requests = self._original_requests
         data.time = self._original_time
 
     def test_retries_then_succeeds(self):
         """连不上要重试，重试成功就不该把异常抛给调用方"""
-        fake = FakeAkshare([remote_disconnected(), remote_disconnected(), make_raw_df()])
-        data.ak = fake
+        fake = FakeRequests([remote_disconnected(), remote_disconnected(), kline_payload()])
+        data.requests = fake
 
-        df = data.fetch_stock_df(make_params())
+        market = data.fetch_market_data(make_params())
 
         self.assertEqual(fake.calls, 3)
-        self.assertEqual(len(df), 2)
-        self.assertEqual(list(df.columns), list(data.BT_COLUMNS))
+        self.assertEqual(len(market.df), 2)
+        self.assertEqual(list(market.df.columns), list(data.BT_COLUMNS))
         # 退避是分钟级、逐次翻倍：1 分钟、2 分钟
         self.assertEqual(self.fake_time.slept, [60, 120])
 
     def test_backoff_is_minute_scale_and_doubles(self):
         """退避要按分钟走，而且逐次翻倍
 
-        接口的限流是分钟级的，秒级退避（曾经是 1.5s / 3s）等于没退避：几次尝试在
-        5 秒内打完，而重试这个动作本身也在给限流添柴，只会让它更早把 IP 掐死。
+        实测"立刻重试"同样有效（失败是每次请求各自独立的，见 utils/data.py 那段注释），
+        所以这个等待不是必需的，是刻意留的余量 —— 坏掉的比例本身以分钟为单位在变。
+        想改成秒级就把 FETCH_BACKOFF 调小，那会让这条用例红，是有意为之。
         """
         delays = [data.retry_delay(n) for n in range(1, data.FETCH_ATTEMPTS)]
 
@@ -132,11 +146,11 @@ class FetchRetryTest(unittest.TestCase):
         抛出去而不是返回空表：空表在调用方那里等于"这个股票没数据"，
         会把网络故障说成代码写错了。
         """
-        fake = FakeAkshare([remote_disconnected()])
-        data.ak = fake
+        fake = FakeRequests([remote_disconnected()])
+        data.requests = fake
 
         with self.assertRaises(requests.exceptions.ConnectionError):
-            data.fetch_stock_df(make_params())
+            data.fetch_market_data(make_params())
 
         self.assertEqual(fake.calls, data.FETCH_ATTEMPTS)
         self.assertEqual(len(self.fake_time.slept), data.FETCH_ATTEMPTS - 1)
@@ -147,11 +161,11 @@ class FetchRetryTest(unittest.TestCase):
         重试是给没人守着的定时任务用的。页面上用户就在跟前，与其让他盯 7 分钟
         转圈，不如让他自己再点一下。
         """
-        fake = FakeAkshare([remote_disconnected()])
-        data.ak = fake
+        fake = FakeRequests([remote_disconnected()])
+        data.requests = fake
 
         with self.assertRaises(requests.exceptions.ConnectionError):
-            data.fetch_stock_df(make_params(), attempts=data.PAGE_ATTEMPTS)
+            data.fetch_market_data(make_params(), attempts=data.PAGE_ATTEMPTS)
 
         self.assertEqual(fake.calls, 1)
         self.assertEqual(self.fake_time.slept, [])
@@ -161,115 +175,191 @@ class FetchRetryTest(unittest.TestCase):
         self.assertEqual(data.PAGE_ATTEMPTS, 1)
 
     def test_bad_json_is_retried(self):
-        """akshare 不做 raise_for_status，错误页会一路走到 r.json()"""
-        fake = FakeAkshare([json.JSONDecodeError("Expecting value", "<html>", 0), make_raw_df()])
-        data.ak = fake
+        """错误页不是 JSON，会一路走到 r.json()"""
+        fake = FakeRequests([FakeResponse(json.JSONDecodeError("Expecting value", "<html>", 0)), kline_payload()])
+        data.requests = fake
 
-        self.assertEqual(len(data.fetch_stock_df(make_params())), 2)
+        self.assertEqual(len(data.fetch_market_data(make_params()).df), 2)
         self.assertEqual(fake.calls, 2)
 
-    def test_unexpected_error_is_not_retried(self):
-        """列名变了之类的错，重试几次只是把同一个错误拖慢几倍"""
-        fake = FakeAkshare([KeyError("日期")])
-        data.ak = fake
+    def test_changed_field_count_is_not_retried(self):
+        """接口字段数变了，重试几次只是把同一个错误拖慢几倍
 
-        with self.assertRaises(KeyError):
-            data.fetch_stock_df(make_params())
+        少了字段的话行长和 KLINE_ALL_FIELDS 对不上，构造 DataFrame 就会抛 ValueError ——
+        这里刻意不兼容这种响应（见 data._to_market_data）。
+        """
+        broken = FakeResponse({"rc": 0, "data": {"code": "000001", "name": "平安银行", "klines": ["1,2,3"]}})
+        fake = FakeRequests([broken])
+        data.requests = fake
+
+        with self.assertRaises(ValueError):
+            data.fetch_market_data(make_params())
 
         self.assertEqual(fake.calls, 1)
         self.assertEqual(self.fake_time.slept, [])
 
-    def test_empty_means_no_data_not_an_error(self):
-        """接口正常返回空表 = 这个代码没数据，不该重试也不该抛"""
-        fake = FakeAkshare([pd.DataFrame()])
-        data.ak = fake
+    def test_no_data_means_no_data_not_an_error(self):
+        """接口说这个代码没行情（data 是 null）= 结论，不该重试也不该抛"""
+        fake = FakeRequests([no_data_payload()])
+        data.requests = fake
 
-        self.assertTrue(data.fetch_stock_df(make_params()).empty)
+        market = data.fetch_market_data(make_params())
+
+        self.assertTrue(market.df.empty)
+        self.assertEqual(market.name, "")
         self.assertEqual(fake.calls, 1)
         self.assertEqual(self.fake_time.slept, [])
 
     def test_timeout_is_forwarded(self):
         """超时必须真的传给 requests
 
-        akshare 自己的默认是 None，而 requests 收到 None 会一直等下去 ——
-        一次卡住的连接就能把 APScheduler 的工作线程永久钉住。
+        requests 收到 timeout=None 会一直等下去 —— 一次卡住的连接就能把
+        APScheduler 的工作线程永久钉住。
         """
-        fake = FakeAkshare([make_raw_df()])
-        data.ak = fake
+        fake = FakeRequests([kline_payload()])
+        data.requests = fake
 
-        data.fetch_stock_df(make_params())
+        data.fetch_market_data(make_params())
 
-        self.assertEqual(fake.kwargs["timeout"], make_params().timeout)
-        self.assertIsNotNone(fake.kwargs["timeout"])
+        self.assertEqual(fake.timeout, make_params().timeout)
+        self.assertIsNotNone(fake.timeout)
+
+    def test_kline_row_is_split_by_field_name(self):
+        """逗号拼的一行要按字段名拆开，顺序抄错必须当场露馅
+
+        接口返回的是 `日期,开盘,收盘,最高,最低,成交量,成交额,振幅,...` —— **收盘排在
+        最高/最低前面**，跟"开高低收"的直觉相反。顺序抄错不会报错，只会安静地画出
+        一条最高价低于最低价的 K 线，所以这里连字段内容和它们之间的常识关系一起断言。
+        """
+        fake = FakeRequests([kline_payload()])
+        data.requests = fake
+
+        first = data.fetch_market_data(make_params()).df.iloc[0]
+
+        self.assertEqual(first["开盘"], 10.0)
+        self.assertEqual(first["收盘"], 10.5)
+        self.assertEqual(first["最高"], 10.6)
+        self.assertEqual(first["最低"], 9.9)
+        self.assertEqual(first["成交量"], 1000)
+        # 行情的底线：最高价不低于其它三个价，最低价不高于其它三个价
+        self.assertGreaterEqual(first["最高"], max(first["开盘"], first["收盘"], first["最低"]))
+        self.assertLessEqual(first["最低"], min(first["开盘"], first["收盘"], first["最高"]))
+
+    def test_name_rides_along_without_extra_request(self):
+        """标的名和 K 线在同一个响应里，捎上它不该多打一次接口
+
+        页面把 name 显示在 K 线图上方，一次点击仍然只发一个请求。
+        """
+        fake = FakeRequests([kline_payload(name="中证红利ETF招商")])
+        data.requests = fake
+
+        market = data.fetch_market_data(make_params("515080"))
+
+        self.assertEqual(market.name, "中证红利ETF招商")
+        self.assertEqual(fake.calls, 1)
 
     def test_backtrader_df_has_datetime_index(self):
         """取数之后的规范化仍要产出英文列名 + DatetimeIndex"""
-        fake = FakeAkshare([make_raw_df()])
-        data.ak = fake
+        fake = FakeRequests([kline_payload()])
+        data.requests = fake
 
-        df = data.to_backtrader_df(data.fetch_stock_df(make_params()))
+        df = data.to_backtrader_df(data.fetch_market_data(make_params()).df)
 
         self.assertEqual(list(df.columns), ["date", "open", "close", "high", "low", "volume"])
         self.assertIsInstance(df.index, pd.DatetimeIndex)
 
 
-class FetcherRoutingTest(unittest.TestCase):
-    """股票和沪市基金走不同接口"""
+class SecidTest(unittest.TestCase):
+    """代码 -> secid 的市场号，以及"一次请求"这条底线"""
 
     def setUp(self):
-        self._original_ak = data.ak
+        self._original_requests = data.requests
         self._original_time = data.time
         data.time = FakeTime()
 
     def tearDown(self):
-        data.ak = self._original_ak
+        data.requests = self._original_requests
         data.time = self._original_time
 
     def fetch(self, symbol: str):
-        fake = FakeAkshare([make_raw_df()])
-        data.ak = fake
-        return fake, data.fetch_stock_df(make_params(symbol))
+        fake = FakeRequests([kline_payload()])
+        data.requests = fake
+        return fake, data.fetch_market_data(make_params(symbol))
 
-    def test_shanghai_fund_uses_fund_endpoint(self):
-        """515080 这类沪市 ETF 必须走 fund_etf_hist_em
+    def test_market_number_by_prefix(self):
+        """6/5/9 开头是沪市(1)，0/2/3/4/8 开头是深市(0)
 
-        走 stock_zh_a_hist 的话市场号按 `startswith("6")` 算成深市，
-        secid 拼出 0.515080（不存在），接口正常返回但 klines 为空 ——
-        表现就是"这只 ETF 没数据"。
+        这十种品种是逐个实测过接口的，落错一个就会出现"这只票没数据"。
+        深市 ETF（15xxxx）和北交所（4/8xxxx）容易顺手写成 1，特意列进来。
         """
-        fake, df = self.fetch("515080")
+        for symbol, expected in [
+            ("600519", "1.600519"),  # 沪主板
+            ("688981", "1.688981"),  # 科创板
+            ("515080", "1.515080"),  # 沪市 ETF
+            ("510300", "1.510300"),  # 沪市 ETF
+            ("900901", "1.900901"),  # 沪市 B 股
+            ("000001", "0.000001"),  # 深主板
+            ("300750", "0.300750"),  # 创业板
+            ("159915", "0.159915"),  # 深市 ETF
+            ("200011", "0.200011"),  # 深市 B 股
+            ("430047", "0.430047"),  # 北交所
+        ]:
+            with self.subTest(symbol=symbol):
+                fake, _ = self.fetch(symbol)
+                self.assertEqual(fake.params["secid"], expected)
 
-        self.assertEqual(fake.method, "fund_etf_hist_em")
-        self.assertEqual(len(df), 2)
+    def test_etf_makes_exactly_one_request(self):
+        """ETF 只发一个请求 —— 这是 515080 能不能查出来的全部差别
 
-    def test_fund_endpoint_gets_no_timeout(self):
-        """fund_etf_hist_em 没有 timeout 形参，多传一个直接 TypeError
+        akshare 的 fund_etf_hist_em 会把市场号查准当成前提，为此先拉一份全市场 ETF
+        代码表：1619 只、每页 100 条 = 17 个串行请求，而且必须全部成功才轮到 kline。
+        单次请求被掐的概率不低，17 次全中的概率约等于 0 —— 所以 515080 在页面上
+        从来没查出来过，而只要 1 次请求的 000001 常常能查出来。
 
-        它的超时是源码里写死的 15 秒，不需要外部传。
+        这个用例红了就说明那条分页老路又回来了。
         """
-        fake, _ = self.fetch("515080")
+        fake, market = self.fetch("515080")
 
-        self.assertNotIn("timeout", fake.kwargs)
-        self.assertEqual(fake.kwargs["symbol"], "515080")
+        self.assertEqual(fake.calls, 1)
+        self.assertEqual(len(market.df), 2)
 
-    def test_stock_still_uses_stock_endpoint_with_timeout(self):
-        """股票那条路不能被这次改动带偏"""
-        fake, _ = self.fetch("600519")
+    def test_no_second_request_when_code_has_no_data(self):
+        """没数据就直接罢手，不许换个市场号再试
 
-        self.assertEqual(fake.method, "stock_zh_a_hist")
-        self.assertEqual(fake.kwargs["timeout"], 10.0)
+        猜错市场号时拿到的可能是个**别的标的**：secid=1.000001 是上证指数，
+        secid=0.000001 才是平安银行，而两者的 code 字段都是 '000001' —— 响应里
+        没有任何东西能让我们事后分辨。所以"两个都试一遍"不是兜底，是静静地
+        把别人的 K 线端给用户。
+        """
+        fake = FakeRequests([no_data_payload()])
+        data.requests = fake
 
-    def test_shenzhen_fund_stays_on_stock_endpoint(self):
-        """深市基金（15xxxx）在 stock 接口上市场号本来就对，不该被顺手套走"""
-        fake, _ = self.fetch("159915")
+        market = data.fetch_market_data(make_params("515080"))
 
-        self.assertEqual(fake.method, "stock_zh_a_hist")
+        self.assertTrue(market.df.empty)
+        self.assertEqual(fake.calls, 1, "又拿另一个市场号试了一次")
+        self.assertEqual(fake.params["secid"], "1.515080")
+
+    def test_period_and_adjust_are_mapped(self):
+        """daily/qfq 要翻成接口认的数字，翻错了接口不报错、只是给错数据"""
+        params = AkshareParams(
+            symbol="000001", period="weekly", start_date="20230101", end_date="20251231", adjust="hfq"
+        )
+        fake = FakeRequests([kline_payload()])
+        data.requests = fake
+
+        data.fetch_market_data(params)
+
+        self.assertEqual(fake.params["klt"], "102")
+        self.assertEqual(fake.params["fqt"], "2")
+        self.assertEqual(fake.params["beg"], "20230101")
+        self.assertEqual(fake.params["end"], "20251231")
 
     def test_date_column_normalized_to_date(self):
-        """两个接口的日期类型不同，出口统一成 date，下游不必猜是哪条路"""
-        _, df = self.fetch("515080")
+        """接口给的是字符串日期，出口统一成 date，下游不必猜"""
+        _, market = self.fetch("515080")
 
-        self.assertIsInstance(df["日期"].iloc[0], datetime.date)
+        self.assertIsInstance(market.df["日期"].iloc[0], datetime.date)
 
 
 class RecipientsTest(unittest.TestCase):

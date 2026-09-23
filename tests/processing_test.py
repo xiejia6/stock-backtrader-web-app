@@ -2,6 +2,9 @@
 
 不联网：用合成行情跑真实的 backtrader，断言的是"页面拿到的 par_df 能直接
 style.format"。这类问题的表现是页面整块表格渲染不出来，只有跑一遍才知道。
+
+取数那部分桩在 utils.processing.fetch_market_data 上（不是更下层的 requests）：
+要断言的是"网页用几次尝试去调它"，桩在下面就看不出这个参数了。
 """
 
 import datetime
@@ -10,9 +13,9 @@ import unittest
 import pandas as pd
 
 from utils import processing
-from utils.data import FETCH_ATTEMPTS
+from utils.data import FETCH_ATTEMPTS, MarketData
 from utils.labels import N_METRICS
-from utils.processing import _cached_stock_df, run_backtrader
+from utils.processing import _cached_market_data, run_backtrader
 from utils.schemas import AkshareParams, BacktraderParams, StrategyBase
 
 
@@ -84,7 +87,7 @@ class MetricColumnTest(unittest.TestCase):
 
 
 def normalized_df(rows: int = 2) -> pd.DataFrame:
-    """fetch_stock_df 出口的样子：中文列名、日期是 date"""
+    """fetch_market_data 出口的样子：中文列名、日期是 date"""
     days = pd.bdate_range("2024-01-01", periods=rows)
     return pd.DataFrame(
         {
@@ -98,6 +101,10 @@ def normalized_df(rows: int = 2) -> pd.DataFrame:
     )
 
 
+def market_data(rows: int = 2, name: str = "平安银行") -> MarketData:
+    return MarketData(normalized_df(rows), name)
+
+
 def ak_params(symbol: str = "515080") -> AkshareParams:
     return AkshareParams(symbol=symbol, period="daily", start_date="20230101", end_date="20251231", adjust="qfq")
 
@@ -105,40 +112,40 @@ def ak_params(symbol: str = "515080") -> AkshareParams:
 class PageFetchTest(unittest.TestCase):
     """网页取数：不重试，且空表不留缓存
 
-    桩掉的是 utils.processing.fetch_stock_df 而不是 akshare：这里要断言的恰好是
+    桩掉的是 utils.processing.fetch_market_data 而不是 requests：这里要断言的恰好是
     "网页用几次尝试去调它"，桩在更下层就看不见这个参数了。
     """
 
     def setUp(self):
-        self._original_fetch = processing.fetch_stock_df
+        self._original_fetch = processing.fetch_market_data
         self.attempts: list = []
         # 缓存是进程级的，不清理会串到别的用例
-        _cached_stock_df.clear()
+        _cached_market_data.clear()
 
     def tearDown(self):
-        processing.fetch_stock_df = self._original_fetch
-        _cached_stock_df.clear()
+        processing.fetch_market_data = self._original_fetch
+        _cached_market_data.clear()
 
-    def stub(self, frames: list) -> None:
+    def stub(self, results: list) -> None:
         """接口按脚本依次返回；顺手记下每次被要求尝试几次
 
         默认值刻意抄真函数的 FETCH_ATTEMPTS 而不是 PAGE_ATTEMPTS：万一哪天网页侧
         忘了传 attempts，这里记到的就会是 4，用例才会红。拿 PAGE_ATTEMPTS 当默认值
         的话，漏传和传对了记下来是一样的，等于没断言。
         """
-        queue = list(frames)
+        queue = list(results)
 
         def fetch(params, attempts=FETCH_ATTEMPTS):
             self.attempts.append(attempts)
             return queue.pop(0) if len(queue) > 1 else queue[0]
 
-        processing.fetch_stock_df = fetch
+        processing.fetch_market_data = fetch
 
     def test_page_does_not_retry(self):
         """网页让取数只尝试一次 —— 重试是定时任务那条路的事，页面上靠用户手点"""
-        self.stub([normalized_df()])
+        self.stub([market_data()])
 
-        processing.gen_stock_df(ak_params())
+        processing.gen_market_data(ak_params())
 
         self.assertEqual(self.attempts, [1], "网页侧应该写死一次尝试")
 
@@ -146,37 +153,48 @@ class PageFetchTest(unittest.TestCase):
         """空表不许留缓存
 
         st.cache_data 默认没有 ttl，留一次就等于留到进程重启；而且缓存键只认被装饰
-        函数自己的代码，改 utils/data.py 里的分流逻辑并不会让它失效。
+        函数自己的代码，改 utils/data.py 里的取数逻辑并不会让它失效。
 
-        真踩到过：515080 在接口被限流那一刻取到空表被缓存住，限流过去之后页面还一直
+        真踩到过：515080 在接口被掐那一刻取到空表被缓存住，接口恢复之后页面还一直
         说「没取到 515080 的行情数据」，接口一次都没再问 —— 看起来就像 ETF 那条路是坏的。
         """
-        self.stub([pd.DataFrame()])
-        self.assertTrue(processing.gen_stock_df(ak_params()).empty)
+        self.stub([MarketData(pd.DataFrame(), "")])
+        self.assertTrue(processing.gen_market_data(ak_params()).df.empty)
 
         # 接口这会儿恢复了
-        self.stub([normalized_df()])
-        df = processing.gen_stock_df(ak_params())
+        self.stub([market_data()])
+        market = processing.gen_market_data(ak_params())
 
-        self.assertFalse(df.empty, "第二次还是空表 = 空表被缓存住了")
+        self.assertFalse(market.df.empty, "第二次还是空表 = 空表被缓存住了")
         self.assertEqual(len(self.attempts), 2, "第二次压根没问接口")
+
+    def test_name_survives_the_cache(self):
+        """标的名要跟着行情一起被缓存住 —— 它是页面 K 线图的标题
+
+        MarketData 是 NamedTuple，st.cache_data 走的是 pickle，取回来还得有名字。
+        """
+        self.stub([market_data(name="中证红利ETF招商")])
+
+        market = processing.gen_market_data(ak_params("515080"))
+
+        self.assertEqual(market.name, "中证红利ETF招商")
 
     def test_ok_result_is_still_cached(self):
         """有数据那次照常走缓存 —— 别修 bug 把缓存一起修没了"""
-        self.stub([normalized_df()])
+        self.stub([market_data()])
 
-        processing.gen_stock_df(ak_params())
-        processing.gen_stock_df(ak_params())
+        processing.gen_market_data(ak_params())
+        processing.gen_market_data(ak_params())
 
         self.assertEqual(len(self.attempts), 1)
 
     def test_cache_is_per_symbol(self):
         """一只票的空表不该把别的票也带空"""
-        self.stub([normalized_df()])
-        processing.gen_stock_df(ak_params("000001"))
+        self.stub([market_data()])
+        processing.gen_market_data(ak_params("000001"))
 
-        self.stub([pd.DataFrame()])
-        processing.gen_stock_df(ak_params("515080"))
+        self.stub([MarketData(pd.DataFrame(), "")])
+        processing.gen_market_data(ak_params("515080"))
 
-        self.stub([normalized_df()])
-        self.assertFalse(processing.gen_stock_df(ak_params("000001")).empty)
+        self.stub([market_data()])
+        self.assertFalse(processing.gen_market_data(ak_params("000001")).df.empty)

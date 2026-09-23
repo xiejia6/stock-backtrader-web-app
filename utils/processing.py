@@ -5,7 +5,7 @@ import backtrader.analyzers as btanalyzers
 import pandas as pd
 import streamlit as st
 
-from .data import PAGE_ATTEMPTS, fetch_stock_df
+from .data import PAGE_ATTEMPTS, MarketData, fetch_market_data
 from .feeds import FastPandasData
 from .logs import logger
 from .schemas import AkshareParams, BacktraderParams, StrategyBase
@@ -34,37 +34,37 @@ def metric_of(value) -> float:
 
 
 @st.cache_data(hash_funcs={AkshareParams: model_hash_func})
-def _cached_stock_df(ak_params: AkshareParams) -> pd.DataFrame:
-    """带缓存的取数，只给 gen_stock_df 用
+def _cached_market_data(ak_params: AkshareParams) -> MarketData:
+    """带缓存的取数，只给 gen_market_data 用
 
     attempts 用 PAGE_ATTEMPTS（=1）：网页不重试。重试是给后台定时任务准备的 ——
     那里没人守着，失败了只能自己再试；页面上用户就在跟前，让他盯 7 分钟转圈不如
     让他自己再点一下。
     """
-    return fetch_stock_df(ak_params, attempts=PAGE_ATTEMPTS)
+    return fetch_market_data(ak_params, attempts=PAGE_ATTEMPTS)
 
 
-def gen_stock_df(ak_params: AkshareParams) -> pd.DataFrame:
-    """生成股票数据（带缓存，仅供 Web UI 调用）
+def gen_market_data(ak_params: AkshareParams) -> MarketData:
+    """生成行情数据（带缓存，仅供 Web UI 调用）
 
-    空表不进缓存 —— 这个分支是真踩过的坑：515080 在接口被限流的那一刻取到空表，
-    被缓存住了，而 st.cache_data 默认没有 ttl、且缓存键只认 gen_stock_df 自己的代码，
-    utils/data.py 里改分流逻辑并不会让它失效。于是限流早过去了、接口一次都没再问，
+    空表不进缓存 —— 这个分支是真踩过的坑：515080 在接口被掐的那一刻取到空表，
+    被缓存住了，而 st.cache_data 默认没有 ttl、且缓存键只认 gen_market_data 自己的代码，
+    utils/data.py 里改取数逻辑并不会让它失效。于是接口早恢复了、一次都没再问，
     页面却一直说「没取到 515080 的行情数据」，看起来就像 ETF 那条路是坏的。
 
     空表也几乎总是"这一刻接口抽风"的产物，不是关于这只标的的结论，本来就不该留。
     清掉不等于当场重试：下一次点击才会重新问接口。
 
     Args:
-        ak_params (AkshareParams): akshare 参数
+        ak_params (AkshareParams): 取数参数
 
     Returns:
-        pd.DataFrame: 股票历史数据
+        MarketData: 行情 + 标的名称（名称来自同一个响应，页面拿它当 K 线图标题）
     """
-    stock_df = _cached_stock_df(ak_params)
-    if stock_df.empty:
-        _cached_stock_df.clear(ak_params)
-    return stock_df
+    market = _cached_market_data(ak_params)
+    if market.df.empty:
+        _cached_market_data.clear(ak_params)
+    return market
 
 
 @st.cache_data(hash_funcs={StrategyBase: model_hash_func, BacktraderParams: model_hash_func})

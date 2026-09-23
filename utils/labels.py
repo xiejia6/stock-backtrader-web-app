@@ -23,7 +23,7 @@ METRIC_LABELS = {
 LABELS = {**PARAM_LABELS, **METRIC_LABELS}
 
 # 策略名与行情选项的中文展示名。这些值是回测和取数的**入参**（config/strategy.yaml
-# 的键要拼成 MaStrategy 类名，period/adjust 直接透传给 akshare），所以只能在展示层
+# 的键要拼成 MaStrategy 类名，period/adjust 直接透传给取数接口），所以只能在展示层
 # 映射，不能改值本身：下拉框配 st.selectbox(..., format_func=...) 用它。
 STRATEGY_LABELS = {
     "Ma": "单均线",

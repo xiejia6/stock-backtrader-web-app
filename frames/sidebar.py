@@ -53,10 +53,11 @@ def akshare_selector_ui() -> AkshareParams:
     symbol = st.sidebar.text_input(
         "股票代码",
         value=DEFAULT_SYMBOL,
-        help="6 位代码：股票如 600519 / 000001，沪市 ETF 如 515080 / 510300（5 开头会自动换接口）",
+        help="6 位代码：股票如 600519 / 000001，ETF 如 515080（沪市）/ 159915（深市），"
+        "填代码即可、不用选类型 —— 市场号按首位判定，见 readme 的「标的范围」",
     )
     # format_func 只改下拉里显示的文字，返回的仍是 daily / weekly / monthly，
-    # 这几个值要原样透传给 akshare，不能翻译
+    # 这几个值要原样透传给取数接口（它认的是 101/102/103 的映射，见 utils/data.py），不能翻译
     period = st.sidebar.selectbox(
         "数据周期", ("daily", "weekly", "monthly"), format_func=lambda p: PERIOD_LABELS.get(p, p)
     )

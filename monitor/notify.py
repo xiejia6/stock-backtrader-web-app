@@ -179,7 +179,7 @@ def build_alert_subject(job: JobConfig, error: BaseException) -> str:
 def retry_note(error: BaseException, stage: str) -> str:
     """这次失败之前到底重试没重试
 
-    只有取数那一层有重试（utils/data.py::fetch_stock_df），而且只重试连接类和解析类
+    只有取数那一层有重试（utils/data.py::fetch_market_data），而且只重试连接类和解析类
     异常。所以"重试过但仍然失败"= 失败在取数阶段 + 异常属于可重试类型；其余都是没
     重试过的意外异常。邮件里必须分清楚，否则看到失败会以为程序压根没做重试。
     """
