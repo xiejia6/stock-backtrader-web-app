@@ -14,15 +14,18 @@ from typing import Dict, List, Type
 import backtrader as bt
 import pandas as pd
 
-from strategy import MaCrossStrategy, MaStrategy
+from strategy import BollRsiAdxStrategy, MaCrossStrategy, MaStrategy
 from strategy.base import BaseStrategy
 from utils.feeds import FastPandasData
 
 from .schemas import Overlay, SignalResult, TradePoint
 
+# 页面侧 pages/1_Monitor.py 还存了一份同样的字典，两边都得加，
+# 漏一个就是"页面上能选、跑起来报未知策略"
 STRATEGIES: Dict[str, Type[BaseStrategy]] = {
     "Ma": MaStrategy,
     "MaCross": MaCrossStrategy,
+    "BollRsiAdx": BollRsiAdxStrategy,
 }
 
 # 信号判定不关心仓位大小和收益，所以资金和股数不开放给用户配：

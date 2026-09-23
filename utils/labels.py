@@ -9,6 +9,13 @@ PARAM_LABELS = {
     "maperiod": "均线周期",
     "fast_length": "快线周期",
     "slow_length": "慢线周期",
+    # 布林带的周期单位是"周"（策略自己从日线聚合出来的），标出来免得当成日线调
+    "bb_period": "布林带周期(周)",
+    "bb_devfactor": "布林带倍数",
+    "rsi_period": "RSI 周期",
+    "rsi_threshold": "RSI 阈值",
+    "adx_period": "ADX 周期",
+    "adx_threshold": "ADX 阈值",
 }
 
 METRIC_LABELS = {
@@ -28,6 +35,7 @@ LABELS = {**PARAM_LABELS, **METRIC_LABELS}
 STRATEGY_LABELS = {
     "Ma": "单均线",
     "MaCross": "双均线交叉",
+    "BollRsiAdx": "周布林+RSI+ADX",
 }
 
 PERIOD_LABELS = {

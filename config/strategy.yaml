@@ -19,3 +19,44 @@ MaCross:
     min: 25
     max: 35
     step: 5
+
+# 注意 max 是 range() 的上界，取不到：min 20 max 26 step 5 得到的是 [20, 25]。
+# 六项相乘就是一次回测的组数，上面 MaCross 是 2×2=4 组，这里是 16 组，
+# 每加一档都要乘进总数里 —— utils/processing.py 是单进程跑的
+BollRsiAdx:
+  -
+    name: bb_period
+    type: int
+    min: 20
+    max: 26
+    step: 5
+  -
+    name: bb_devfactor
+    type: int
+    min: 2
+    max: 4
+    step: 1
+  -
+    name: rsi_period
+    type: int
+    min: 14
+    max: 15
+    step: 1
+  -
+    name: rsi_threshold
+    type: int
+    min: 25
+    max: 31
+    step: 5
+  -
+    name: adx_period
+    type: int
+    min: 14
+    max: 15
+    step: 1
+  -
+    name: adx_threshold
+    type: int
+    min: 15
+    max: 21
+    step: 5

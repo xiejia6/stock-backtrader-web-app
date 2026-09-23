@@ -14,12 +14,14 @@ from charts import render_test_chart
 from monitor import notify, runner, store
 from monitor.scheduler import get_scheduler, next_run_time, sync_jobs, validate_cron
 from monitor.schemas import JobConfig, RunRecord, SmtpConfig
-from strategy import MaCrossStrategy, MaStrategy
+from strategy import BollRsiAdxStrategy, MaCrossStrategy, MaStrategy
 from utils.labels import STRATEGY_LABELS
 
 st.set_page_config(page_title="定时监控", page_icon=":alarm_clock:", layout="wide")
 
-STRATEGIES = {"Ma": MaStrategy, "MaCross": MaCrossStrategy}
+# 和执行侧 monitor/signals.py 的 STRATEGIES 各存一份，目前没有共用，
+# 新增策略两边都要加，漏一个就是"页面上能选、跑起来报未知策略"
+STRATEGIES = {"Ma": MaStrategy, "MaCross": MaCrossStrategy, "BollRsiAdx": BollRsiAdxStrategy}
 
 PERIODS = ("daily", "weekly", "monthly")
 ADJUSTS = {"前复权": "qfq", "后复权": "hfq", "不复权": ""}
