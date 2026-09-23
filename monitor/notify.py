@@ -107,9 +107,9 @@ def send_mail(
 
 
 def build_subject(job: JobConfig, result: SignalResult) -> str:
-    """邮件主题，形如 [股票监控] 600070 Ma 买入信号 2026-09-22"""
+    """邮件主题，形如 [监控] 600070 Ma 买入信号 2026-09-22"""
     label = SIGNAL_LABELS.get(result.signal, result.signal)
-    return f"[股票监控] {job.symbol} {job.strategy} {label} {result.bar_date or ''}".strip()
+    return f"[监控] {job.symbol} {job.strategy} {label} {result.bar_date or ''}".strip()
 
 
 def build_chart_title(job: JobConfig, result: SignalResult) -> str:
@@ -144,7 +144,7 @@ def render_signal_html(job: JobConfig, result: SignalResult, triggered_at: datet
         ("信号价", _fmt_price(result.price)),
         ("最新收盘", f"{result.close} （{_fmt_pct(result.change_pct)}）"),
         ("数据截止", html.escape(result.bar_date or "-")),
-        ("当前持仓", f"{result.position} 股" if result.position else "空仓"),
+        # ("当前持仓", f"{result.position} 股" if result.position else "空仓"),
     ]
     for key, value in result.context.items():
         rows.append((f"指标 {key}", str(value)))
@@ -162,18 +162,17 @@ def render_signal_html(job: JobConfig, result: SignalResult, triggered_at: datet
   <p style="margin:18px 0 6px;color:#888;font-size:13px;">最近 120 根 bar 走势与历史买卖点：</p>
   <img src="cid:{IMAGE_CID}" alt="signal chart" style="max-width:100%;border:1px solid #eee;border-radius:4px;"/>
   <p style="margin:18px 0 0;color:#aaa;font-size:12px;">
-    信号价是触发信号那根 bar 的收盘价；backtrader 的市价单在下一根 bar 开盘成交，
-    实际成交价会落在次日开盘附近。本邮件由回测逻辑自动生成，不构成投资建议。
+    Powered by xedes
   </p>
 </body></html>"""
 
 
 def build_alert_subject(job: JobConfig, error: BaseException) -> str:
-    """预警邮件主题，形如 [股票监控] 任务失败 600519 Ma ConnectionError
+    """预警邮件主题，形如 [监控] 任务失败 600519 Ma ConnectionError
 
     带上异常类型：收件箱列表里就能看出是"接口连不上"还是"代码出了问题"。
     """
-    return f"[股票监控] 任务失败 {job.symbol} {job.strategy} {type(error).__name__}"
+    return f"[监控] 任务失败 {job.symbol} {job.strategy} {type(error).__name__}"
 
 
 def retry_note(error: BaseException, stage: str) -> str:
