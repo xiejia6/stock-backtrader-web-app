@@ -12,9 +12,11 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import requests
 
-from monitor import notify, signals, store
-from monitor.schemas import JobConfig, SmtpConfig
+from monitor import notify, runner, signals, store
+from monitor.schemas import JobConfig, RunRecord, SmtpConfig
+from utils.data import FETCH_ATTEMPTS
 
 
 def make_stock_df(closes: list) -> pd.DataFrame:
@@ -303,6 +305,166 @@ class NotifyTest(unittest.TestCase):
         self.assertIn("买入信号", subject)
         # 图表标题必须是纯英文：绘图环境没有中文字体
         self.assertNotIn("买", notify.build_chart_title(job, result))
+
+
+class FailureAlertTest(unittest.TestCase):
+    """任务失败时的预警邮件
+
+    只把 judge() 换成抛异常，其余（判重、落库、发信）全部走真实代码 ——
+    这三件事正是最容易写错的地方。
+    """
+
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._original_db = store.DEFAULT_DB_PATH
+        store.DEFAULT_DB_PATH = Path(self._tmpdir.name) / "alert.db"
+        store._initialized.clear()
+
+        # 默认收件人和任务自己的收件人故意不一样：预警必须发给默认那份
+        store.save_smtp(
+            SmtpConfig(
+                host="smtp.test",
+                port=465,
+                use_ssl=True,
+                username="u@test.com",
+                password="pw",
+                recipients=["default@test.com"],
+            )
+        )
+
+        self.sent = []
+        self.fail_send = False
+        self._original_ssl = smtplib.SMTP_SSL
+        test_case = self
+
+        class FakeSMTP:
+            def __init__(self, host, port, timeout=None):
+                pass
+
+            def login(self, username, password):
+                pass
+
+            def send_message(self, msg):
+                if test_case.fail_send:
+                    raise smtplib.SMTPException("smtp down")
+                test_case.sent.append(msg)
+
+            def quit(self):
+                pass
+
+            def close(self):
+                pass
+
+        smtplib.SMTP_SSL = FakeSMTP
+
+        self._original_judge = runner.judge
+        self.job_id = store.save_job(
+            JobConfig(
+                name="job",
+                symbol="600519",
+                strategy="Ma",
+                params={"maperiod": 15},
+                recipients=["owner@test.com"],
+            )
+        )
+
+    def tearDown(self):
+        runner.judge = self._original_judge
+        smtplib.SMTP_SSL = self._original_ssl
+        store.DEFAULT_DB_PATH = self._original_db
+        store._initialized.clear()
+        self._tmpdir.cleanup()
+
+    def fail_with(self, error: Exception) -> RunRecord:
+        """让这次执行在取数阶段抛指定的异常"""
+
+        def boom(job):
+            raise error
+
+        runner.judge = boom
+        return runner.execute_job(self.job_id)
+
+    def succeed(self) -> RunRecord:
+        """跑一次成功的执行：横盘 -> 无信号 -> 不发信，用来验证"恢复"能否重置判重"""
+        frame = make_stock_df([10.0] * 60)
+        runner.judge = lambda job: (frame, signals.detect_signal(frame, "Ma", {"maperiod": 15}))
+        return runner.execute_job(self.job_id)
+
+    def body_of(self, index: int = 0) -> str:
+        """预警邮件是 text/plain + text/html 两段，取 HTML 那段"""
+        msg = self.sent[index]
+        html_part = next(p for p in msg.walk() if p.get_content_type() == "text/html")
+        return html_part.get_payload(decode=True).decode()
+
+    def test_retryable_failure_alerts_default_recipients(self):
+        """连接类失败要发预警，且发给默认收件人而不是任务自己的收件人"""
+        record = self.fail_with(requests.exceptions.ConnectionError("Remote end closed connection"))
+
+        self.assertEqual(record.status, "error")
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.sent[0]["To"], "default@test.com")
+        self.assertIn("ConnectionError", self.sent[0]["Subject"])
+        self.assertIn("已发预警", record.message)
+
+    def test_retryable_failure_says_it_retried(self):
+        """邮件要写明重试过几次、退避多久 —— 否则会以为程序压根没重试"""
+        self.fail_with(requests.exceptions.ConnectionError("x"))
+
+        body = self.body_of()
+        self.assertIn(f"已尝试 {FETCH_ATTEMPTS} 次", body)
+        self.assertIn(notify.RETRY_SCHEDULE, body)
+        self.assertIn("取数并判定信号", body)
+
+    def test_unexpected_error_says_not_retried(self):
+        """KeyError 这类不在重试名单里，邮件要说清楚重试也不会好转"""
+        self.fail_with(KeyError("日期"))
+
+        body = self.body_of()
+        self.assertIn("未做重试", body)
+        self.assertNotIn("已尝试", body)
+
+    def test_same_error_alerts_once(self):
+        """接口被限流时每个 tick 都失败，同一种异常只发第一封"""
+        self.fail_with(requests.exceptions.ConnectionError("x"))
+        second = self.fail_with(requests.exceptions.ConnectionError("x"))
+
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("未重复发预警", second.message)
+        # 异常本身仍要如实记进执行记录，只是不再发信
+        self.assertIn("ConnectionError", second.message)
+
+    def test_different_error_alerts_again(self):
+        """错误类型变了要重新提醒 —— 这是另一个问题，不是一个问题的重复"""
+        self.fail_with(requests.exceptions.ConnectionError("x"))
+        self.fail_with(KeyError("日期"))
+
+        self.assertEqual(len(self.sent), 2)
+
+    def test_recovery_resets_the_dedupe(self):
+        """中间成功过一次，之后再失败就要重新发"""
+        self.fail_with(requests.exceptions.ConnectionError("x"))
+        self.assertEqual(self.succeed().status, "ok")
+        self.fail_with(requests.exceptions.ConnectionError("x"))
+
+        self.assertEqual(len(self.sent), 2)
+
+    def test_no_default_recipients_is_recorded_not_raised(self):
+        """没配默认收件人就发不出去，但只能记账，不能把异常抛给调度器"""
+        store.save_smtp(SmtpConfig(host="smtp.test", username="u@test.com"))
+
+        record = self.fail_with(requests.exceptions.ConnectionError("x"))
+
+        self.assertEqual(self.sent, [])
+        self.assertIn("未发预警", record.message)
+
+    def test_alert_failure_does_not_escape(self):
+        """预警自己也发不出去时只能记账 —— 异常冲出去会中断整个调度"""
+        self.fail_send = True
+
+        record = self.fail_with(requests.exceptions.ConnectionError("x"))
+
+        self.assertEqual(record.status, "error")
+        self.assertIn("预警未发出", record.message)
 
 
 if __name__ == "__main__":

@@ -109,8 +109,22 @@ class FetchRetryTest(unittest.TestCase):
         self.assertEqual(fake.calls, 3)
         self.assertEqual(len(df), 2)
         self.assertEqual(list(df.columns), list(data.BT_COLUMNS))
-        # 退避是递增的：1.5s、3.0s，别做成固定间隔猛敲接口
-        self.assertEqual(self.fake_time.slept, [1.5, 3.0])
+        # 退避是分钟级、逐次翻倍：1 分钟、2 分钟
+        self.assertEqual(self.fake_time.slept, [60, 120])
+
+    def test_backoff_is_minute_scale_and_doubles(self):
+        """退避要按分钟走，而且逐次翻倍
+
+        接口的限流是分钟级的，秒级退避（曾经是 1.5s / 3s）等于没退避：几次尝试在
+        5 秒内打完，而重试这个动作本身也在给限流添柴，只会让它更早把 IP 掐死。
+        """
+        delays = [data.retry_delay(n) for n in range(1, data.FETCH_ATTEMPTS)]
+
+        self.assertEqual(delays, [60, 120, 240])
+        for earlier, later in zip(delays, delays[1:]):
+            self.assertEqual(later, earlier * 2)
+        # 全部以分钟计 —— 改回秒级就是把这个用例打红
+        self.assertTrue(all(d >= 60 for d in delays), f"退避不该低于一分钟：{delays}")
 
     def test_gives_up_after_max_attempts(self):
         """重试到顶还是失败，要把异常抛出去
@@ -127,6 +141,25 @@ class FetchRetryTest(unittest.TestCase):
         self.assertEqual(fake.calls, data.FETCH_ATTEMPTS)
         self.assertEqual(len(self.fake_time.slept), data.FETCH_ATTEMPTS - 1)
 
+    def test_page_path_does_not_retry(self):
+        """网页侧 attempts=1：一次不成就抛，不睡不退避
+
+        重试是给没人守着的定时任务用的。页面上用户就在跟前，与其让他盯 7 分钟
+        转圈，不如让他自己再点一下。
+        """
+        fake = FakeAkshare([remote_disconnected()])
+        data.ak = fake
+
+        with self.assertRaises(requests.exceptions.ConnectionError):
+            data.fetch_stock_df(make_params(), attempts=data.PAGE_ATTEMPTS)
+
+        self.assertEqual(fake.calls, 1)
+        self.assertEqual(self.fake_time.slept, [])
+
+    def test_page_attempts_is_one(self):
+        """网页那个常量本身就是"不重试"，别被改成 2 以上"""
+        self.assertEqual(data.PAGE_ATTEMPTS, 1)
+
     def test_bad_json_is_retried(self):
         """akshare 不做 raise_for_status，错误页会一路走到 r.json()"""
         fake = FakeAkshare([json.JSONDecodeError("Expecting value", "<html>", 0), make_raw_df()])
@@ -136,7 +169,7 @@ class FetchRetryTest(unittest.TestCase):
         self.assertEqual(fake.calls, 2)
 
     def test_unexpected_error_is_not_retried(self):
-        """列名变了之类的错重试三次只是把同一个错误拖慢三倍"""
+        """列名变了之类的错，重试几次只是把同一个错误拖慢几倍"""
         fake = FakeAkshare([KeyError("日期")])
         data.ak = fake
 

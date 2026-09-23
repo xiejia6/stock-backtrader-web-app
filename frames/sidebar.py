@@ -11,6 +11,25 @@ from utils.schemas import AkshareParams, BacktraderParams
 DEFAULT_SYMBOL = "000001"
 DEFAULT_YEARS = 3
 
+# 佣金按「万分之几」填。券商的报价本来就是万2.5、万3这么说的，直接填那个数字比填比例
+# 少四个 0，也不用数小数点后头有几个零（0.00025 到底几个 0，看一眼是数不清的）。
+# 存进 BacktraderParams 的仍然是比例 —— backtrader 那边、已有的回测记录和测试都不用跟着改。
+COMMISSION_IN_TEN_THOUSAND = 10000.0
+# 默认万10（= 原来的 0.001，千一）。
+# 换单位时**刻意没动这个数**：佣金一变，同一组参数的收益率就跟着变，跟以前的回测结果
+# 没法比了。想改成现在的常见费率（万2.5~万3）就把这里调成 2.5 或 3。
+DEFAULT_COMMISSION = 10.0
+
+
+def commission_fee_of(per_ten_thousand: float) -> float:
+    """万分之 N -> 比例（万3 = 0.0003）
+
+    抽成函数是为了让这个换算只有一个说法：界面上填的是万分之，喂给 backtrader 的必须是
+    比例，中间差着四个数量级，写错一处就是佣金整体差 10 倍 —— 而回测结果看上去照样合理，
+    不会报错。
+    """
+    return per_ten_thousand / COMMISSION_IN_TEN_THOUSAND
+
 
 def years_ago(years: int) -> datetime.date:
     """今天的 N 年前
@@ -64,12 +83,24 @@ def backtrader_selector_ui() -> BacktraderParams:
     start_date = st.sidebar.date_input("回测开始日期", years_ago(DEFAULT_YEARS))
     end_date = st.sidebar.date_input("回测结束日期", datetime.datetime.today())
     start_cash = st.sidebar.number_input("初始资金", min_value=0, value=100000, step=10000)
-    commission_fee = st.sidebar.number_input("交易佣金比例", min_value=0.0, max_value=1.0, value=0.001, step=0.0001)
+    # format 必须显式写，而且要和 step 对齐：Streamlit 对 float 的默认格式是 "%0.2f"
+    # （streamlit/elements/widgets/number_input.py 里是 `format = "%d" if int_value else "%0.2f"`），
+    # 显示精度比 step 粗的话，按钮每下都在动、只是看不出来 —— 这个坑在佣金这个框上真踩过。
+    commission = st.sidebar.number_input(
+        "佣金（万分之）",
+        min_value=0.0,
+        max_value=100.0,
+        value=DEFAULT_COMMISSION,
+        step=0.1,
+        format="%.1f",
+        help="填万分之几，一位小数：万3就填 3、万2.5填 2.5。现在券商多是万2.5~万3，"
+        "老账户可能到万10。「单笔最低5元」不建模，这里一律按成交额比例收",
+    )
     stake = st.sidebar.number_input("每次交易股数", min_value=0, value=100, step=10)
     return BacktraderParams(
         start_date=start_date,
         end_date=end_date,
         start_cash=start_cash,
-        commission_fee=commission_fee,
+        commission_fee=commission_fee_of(commission),
         stake=stake,
     )

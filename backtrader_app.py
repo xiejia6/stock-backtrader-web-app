@@ -29,12 +29,16 @@ def main():
         stock_df = gen_stock_df(ak_params)
     except Exception as e:
         # 取数是纯网络调用，超时/连接被掐断都往这里冒。以前会直接弹 Streamlit 的
-        # traceback 页面，现在换成看得懂的提示 —— 见 utils/data.py 里的重试与超时。
+        # traceback 页面，现在换成看得懂的提示。
+        # 这里不重试：重试是定时任务那条路的事（utils/data.py 的 FETCH_ATTEMPTS），
+        # 页面上让人盯着转圈等上几分钟，不如让他自己再点一次。
         logger.exception(f"取数失败: {e}")
-        st.error(f"取行情失败：{type(e).__name__}: {e}。等几秒再试，仍失败可以换代码或改时间段。")
+        st.error(f"取行情失败：{type(e).__name__}: {e}。等几秒再点一次；仍失败可以换代码或改时间段。")
         return
 
     if stock_df.empty:
+        # 空表不会被缓存（见 utils.processing.gen_stock_df），所以再点一下是真的重新问接口，
+        # 不会一直端出上一次那份空表
         st.error(f"没取到 {ak_params.symbol} 的行情数据：确认代码是否正确、所选区间内是否有交易日。")
         return
 

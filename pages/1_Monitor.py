@@ -38,16 +38,17 @@ SMTP_PRESETS = {
 }
 
 # 常用的几个触发点，省得手写 cron。键是给人看的说明，值是 5 段式表达式。
+# 四个都设在开盘/收盘点位之后 5 分钟，而不是正好卡在 09:30 / 11:30 / 13:00 / 15:00：
+# 那一刻对应的 bar 还没走完（收盘那根要等收盘价定稿），拿它判出来的信号当天会反复翻转。
 CRON_PRESETS = {
-    "每个交易日 15:30（收盘后）": "30 15 * * 1-5",
-    "每个交易日 09:35（开盘后）": "35 9 * * 1-5",
-    "每周一 09:00": "0 9 * * 1",
-    "每天 15:30": "30 15 * * *",
-    "每小时整点": "0 * * * *",
+    "上午开盘（09:35）": "35 9 * * 1-5",
+    "上午收盘（11:35）": "35 11 * * 1-5",
+    "下午开盘（13:05）": "5 13 * * 1-5",
+    "下午收盘（15:05）": "5 15 * * 1-5",
 }
 CUSTOM_CRON = "自定义（选这个后直接改下面的表达式）"
-# 新建任务时的默认触发点：A 股收盘后，工作日
-DEFAULT_CRON_PRESET = "每个交易日 15:30（收盘后）"
+# 新建任务时的默认触发点：A 股下午收盘后，工作日
+DEFAULT_CRON_PRESET = "下午收盘（15:05）"
 
 store.init_db()
 # 本地 `streamlit run` 时调度器随首个页面加载启动；Docker 走 serve.py 提前启动
@@ -385,12 +386,18 @@ def smtp_preset_of(host: str) -> str:
     return "自定义"
 
 
-def render_smtp_tab() -> None:
-    """SMTP 配置与测试发信"""
+def render_smtp_sidebar() -> None:
+    """SMTP 配置与测试发信（侧边栏）
+
+    放侧边栏而不是标签页：这一整套是全局的、配一次就不动的，不该和任务列表抢主区域
+    的宽度。端口和 SSL 在窄栏里排两列会挤，所以竖着放。
+    """
     smtp = store.load_smtp()
 
+    st.sidebar.markdown("# 邮件设置")
+
     # 选预设只改下面几个输入框的初始值，不改已保存的配置；不改的话按自定义手填
-    preset_label = st.selectbox(
+    preset_label = st.sidebar.selectbox(
         "邮箱服务商",
         list(SMTP_PRESETS),
         index=index_of(list(SMTP_PRESETS), smtp_preset_of(smtp.host)),
@@ -400,18 +407,17 @@ def render_smtp_tab() -> None:
     preset = SMTP_PRESETS[preset_label]
     host_default, port_default, ssl_default = preset if preset else (smtp.host, smtp.port, smtp.use_ssl)
 
-    with st.form("smtp_form"):
+    with st.sidebar.form("smtp_form"):
         host = st.text_input("SMTP 服务器", value=host_default, help="如 smtp.qq.com、smtp.163.com")
-        col_port, col_ssl = st.columns(2)
-        port = col_port.number_input("端口", value=int(port_default), min_value=1, max_value=65535, step=1)
-        use_ssl = col_ssl.checkbox("使用 SSL", value=ssl_default, help="465 端口勾选；587 端口走 STARTTLS 则不勾")
+        port = st.number_input("端口", value=int(port_default), min_value=1, max_value=65535, step=1)
+        use_ssl = st.checkbox("使用 SSL", value=ssl_default, help="465 端口勾选；587 端口走 STARTTLS 则不勾")
         username = st.text_input("登录用户名", value=smtp.username, help="通常就是邮箱地址")
         password = st.text_input("密码 / 授权码", value=smtp.password, type="password")
         sender = st.text_input("发件地址", value=smtp.sender, help="留空则用登录用户名")
         recipients = st.text_input(
             "默认收件地址",
             value=", ".join(smtp.recipients),
-            help="多个地址用英文逗号分隔。任务自己填了收件地址就以任务为准，这里是兜底",
+            help="多个地址用英文逗号分隔。任务自己填了收件地址就以任务为准；失败预警也只发这里",
         )
         saved = st.form_submit_button("保存", type="primary")
 
@@ -430,13 +436,15 @@ def render_smtp_tab() -> None:
         st.session_state["flash"] = "SMTP 配置已保存"
         st.rerun()
 
-    st.divider()
-    st.subheader("发送测试邮件")
-    test_to = st.text_input("测试收件地址", value=", ".join(smtp.recipients), help="留空则用上面配置的默认收件地址")
-    if st.button("发送测试邮件"):
+    st.sidebar.divider()
+    st.sidebar.markdown("**发送测试邮件**")
+    test_to = st.sidebar.text_input(
+        "测试收件地址", value=", ".join(smtp.recipients), help="留空则用上面配置的默认收件地址"
+    )
+    if st.sidebar.button("发送测试邮件"):
         target = SmtpConfig(**{**smtp.model_dump(), "recipients": parse_recipients(test_to) or smtp.recipients})
         if not target.is_ready:
-            st.error("SMTP 未配置完整：服务器、发件人、收件人都要有")
+            st.sidebar.error("SMTP 未配置完整：服务器、发件人、收件人都要有")
             return
         with st.spinner("正在发送…"):
             try:
@@ -453,9 +461,9 @@ def render_smtp_tab() -> None:
                     image=render_test_chart(),
                 )
             except Exception as e:
-                st.error(f"发送失败：{type(e).__name__}: {e}")
+                st.sidebar.error(f"发送失败：{type(e).__name__}: {e}")
             else:
-                st.success("测试邮件已发送，去收件箱看看图片是否正常显示")
+                st.sidebar.success("测试邮件已发送，去收件箱看看图片是否正常显示")
 
 
 def render_runs_tab() -> None:
@@ -497,7 +505,10 @@ def main() -> None:
     if flash := st.session_state.pop("flash", None):
         st.success(flash)
 
-    tab_tasks, tab_smtp, tab_runs = st.tabs(["任务", "邮件设置", "执行历史"])
+    # 邮件设置是全局的、配一次就不动，放侧边栏，主区域留给任务和执行历史
+    render_smtp_sidebar()
+
+    tab_tasks, tab_runs = st.tabs(["任务", "执行历史"])
 
     with tab_tasks:
         st.subheader("任务列表")
@@ -521,9 +532,6 @@ def main() -> None:
         else:
             st.subheader("新建任务")
             render_job_form(None, nonce)
-
-    with tab_smtp:
-        render_smtp_tab()
 
     with tab_runs:
         render_runs_tab()

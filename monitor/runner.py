@@ -50,12 +50,15 @@ def execute_job(job_id: int, trigger: str = "cron") -> Optional[RunRecord]:
 def _execute(job: JobConfig, trigger: str) -> RunRecord:
     started = datetime.now()
     record = RunRecord(job_id=job.id, job_name=job.name, started_at=started.isoformat(timespec="seconds"))
+    # 失败发生在哪个环节要写进预警邮件：取数挂了和通知挂了，处理方式完全不同
+    stage = notify.STAGE_FETCH
     try:
         stock_df, result = judge(job)
         record.signal = result.signal
         record.bar_date = result.bar_date
         record.price = result.price
 
+        stage = notify.STAGE_NOTIFY
         record.notified, note = _maybe_notify(job, stock_df, result, started)
         record.message = note
         logger.info(f"[{trigger}] {job.name} {job.symbol} {result.signal} @ {result.bar_date} - {note}")
@@ -63,10 +66,66 @@ def _execute(job: JobConfig, trigger: str) -> RunRecord:
         record.status = "error"
         record.message = f"{type(e).__name__}: {e}"
         logger.exception(f"[{trigger}] 任务 {job.name} 执行失败: {e}")
+        # 预警必须在 save_run 之前发：_alert_failure 靠"上一条执行记录"判断是不是
+        # 同一个错误，这会儿本条还没落库，读到的正好是上一次。
+        if alert_note := _alert_failure(job, e, stage, trigger, datetime.now()):
+            record.message = f"{record.message}｜{alert_note}"
     finally:
         record.finished_at = datetime.now().isoformat(timespec="seconds")
         store.save_run(record)
     return record
+
+
+def _alert_failure(
+    job: JobConfig,
+    error: BaseException,
+    stage: str,
+    trigger: str,
+    failed_at: datetime,
+) -> str:
+    """任务失败时给「邮件设置」里的默认收件人发一封预警，返回一句说明（没发则返回空串）
+
+    收件人用 SmtpConfig.recipients（全局默认收件地址）而不是 job.recipients：
+    任务自己那份配置正是可能坏掉的东西，预警不能再依赖它。
+
+    连续同一种异常只发第一封 —— 接口被限流时每个 cron tick 都会失败，一封封发出去
+    只会把收件箱刷满。判据是上一条执行记录的异常类型：类型变了、或者中间成功过一次，
+    都会重新发。
+
+    本函数不抛异常：它跑在 _execute 的 except 分支里，抛出去就冲破了本模块
+    "任何异常都只写进 runs 表，不向调度器抛" 的约定。
+    """
+    kind = type(error).__name__
+    try:
+        smtp = store.load_smtp()
+        if not smtp.server_ready:
+            return "SMTP 未配置完整，未发预警"
+        if not smtp.recipients:
+            return "没有默认收件地址，未发预警"
+
+        previous = store.last_run(job.id)
+        if previous is not None and previous.status == "error" and error_kind(previous.message) == kind:
+            return f"上次失败也是 {kind}，未重复发预警"
+
+        notify.send_mail(
+            smtp,
+            subject=notify.build_alert_subject(job, error),
+            html_body=notify.render_alert_html(job, error, stage, trigger, failed_at),
+            recipients=smtp.recipients,
+        )
+    except Exception as e:
+        logger.exception(f"任务 {job.name} 发预警失败: {e}")
+        return f"预警未发出：{type(e).__name__}: {e}"
+    return f"已发预警至 {', '.join(smtp.recipients)}"
+
+
+def error_kind(message: str) -> str:
+    """ "ConnectionError: ('Connection aborted.', ...)" -> "ConnectionError"
+
+    异常类型从 message 里反解，而不是单开一列存进 runs 表：这张表的 message 一直是
+    f"{type(e).__name__}: {e}" 这个格式，历史记录也符合，为它加一次 ALTER TABLE 不划算。
+    """
+    return message.split(":", 1)[0].strip()
 
 
 def judge(job: JobConfig) -> Tuple[pd.DataFrame, SignalResult]:
@@ -124,7 +183,11 @@ def _maybe_notify(
     try:
         notify.send_mail(smtp, subject=subject, html_body=html_body, image=image, recipients=recipients)
     except Exception as e:
-        # 已经画好图、拼好信了，发送失败只记账，别把整次执行标成 error
+        # 通知失败就忽略：行情取到了、信号也判出来了，这次执行本身是成功的，不该因为
+        # 信发不出去就标成 error，也不发失败预警 —— 预警走的是同一个 SMTP 配置，
+        # 服务端挂了大概率一起挂，只会多一封同样发不出去的信，把收件箱和日志都搅浑。
+        # 代价记一下：任务自己的收件地址填错时，预警本来是发得出去的，这里也一并忽略了；
+        # 但原因会写进这条执行记录的「说明」，执行历史里查得到，不值得为它改语义。
         logger.exception(f"任务 {job.name} 邮件发送失败: {e}")
         return False, f"邮件发送失败: {e}"
 

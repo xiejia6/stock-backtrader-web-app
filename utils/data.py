@@ -29,13 +29,30 @@ BT_COLUMNS = {
 #   requests.exceptions.ConnectionError: ('Connection aborted.',
 #       RemoteDisconnected('Remote end closed connection without response'))
 # 这既不是收盘也不是代码写错了 —— 收盘只影响数据更不更新，连接照样能建。真实原因
-# 通常是接口侧限流/瞬时限流、服务端节点被摘、或中间网络设备切连接。单发一枪很容易
-# 正好撞上，重试几次基本就过去了。
-FETCH_ATTEMPTS = 3
-FETCH_BACKOFF = 1.5  # 秒；第 N 次失败后等 FETCH_BACKOFF * N 再试
+# 通常是接口侧限流/瞬时限流、服务端节点被摘、或中间网络设备切连接。
+#
+# 退避按**分钟**走，而且是逐次翻倍的：这类限流是分钟级的，被掐之后往往要缓一阵
+# 才恢复，秒级重试（曾经是 1.5s / 3s）等于没退避，三次尝试在 5 秒内打完 —— 而重试
+# 这个动作本身也在给限流添柴，只会让它更早把 IP 掐死。
+#
+# 这套重试只给**定时任务**用（monitor/runner.py）。网页侧传 attempts=1，一次不成就
+# 直接报错 —— 页面上用户就坐在跟前，与其让他盯 7 分钟转圈，不如让他自己再点一下。
+FETCH_ATTEMPTS = 4  # 定时任务总共尝试几次（含首次）
+FETCH_BACKOFF = 60  # 秒；首次退避 60s，之后逐次翻倍 → 等 1 / 2 / 4 分钟
+PAGE_ATTEMPTS = 1  # 网页侧：不重试，一次不成就抛
+
+
+def retry_delay(attempt: int) -> float:
+    """第 attempt 次失败之后要等多少秒（attempt 从 1 开始）
+
+    指数退避：60s、120s、240s。抽成函数是为了让"下次等多久"只有一个说法，
+    日志、邮件和测试都从这里取，不会各自写死一份。
+    """
+    return FETCH_BACKOFF * 2 ** (attempt - 1)
+
 
 # 值得重试的异常。"连接类"和"解析类"都要重试，但别的一律不该重试 ——
-# 比如列名变了会抛 KeyError，重试三次只是把同一个错误拖慢三倍。
+# 比如列名变了会抛 KeyError，重试几次只是把同一个错误拖慢几倍。
 RETRYABLE_ERRORS = (
     requests.exceptions.RequestException,  # 连不上/被掐断/超时/DNS 失败，RemoteDisconnected 也归这里
     json.JSONDecodeError,  # akshare 不做 raise_for_status，错误页会一路走到 r.json()
@@ -57,6 +74,11 @@ def _resolve_fetcher(ak_params: AkshareParams):
     market_code=1，000001 会被解析成上证指数而不是平安银行 —— 拿到的是另一个标的，
     而且非空，比返回空表更危险。
 
+    分流对 5 开头的基金是稳的：fund_etf_hist_em 先查一份 ETF 代码→市场号表，查不到
+    （KeyError）就**先试市场 1 再试市场 0**，而沪市基金的答案正好是 1。所以哪怕那张表
+    没拉到、或者里面根本没有这只，落到的 secid 仍然是对的 —— 实测 secid=1.515080 能
+    查出「中证红利ETF招商」，而 0.515080 查不出来。
+
     timeout 只有 stock_zh_a_hist 认；fund_etf_hist_em 没这个形参，多传一个直接 TypeError。
     后者的超时是源码里写死的 15 秒，不需要也不接受外部传入。
     """
@@ -67,36 +89,38 @@ def _resolve_fetcher(ak_params: AkshareParams):
     return ak.stock_zh_a_hist, params
 
 
-def fetch_stock_df(ak_params: AkshareParams) -> pd.DataFrame:
-    """从 akshare 拉取历史行情（不带缓存，带重试）
+def fetch_stock_df(ak_params: AkshareParams, attempts: int = FETCH_ATTEMPTS) -> pd.DataFrame:
+    """从 akshare 拉取历史行情（不带缓存，可带重试）
 
     股票和沪市基金（ETF）都从这里走，按代码自动选接口，见 _resolve_fetcher。
 
     Args:
         ak_params (AkshareParams): akshare 参数
+        attempts (int): 总共尝试几次（含首次）。默认 FETCH_ATTEMPTS，给没人守着的
+            定时任务用；网页传 PAGE_ATTEMPTS=1，一次不成就抛，用户自己再点
 
     Returns:
         pd.DataFrame: 中文列名的行情数据，取不到时返回空 DataFrame
 
     Raises:
-        requests.exceptions.RequestException: 重试到顶仍连不上行情接口
+        requests.exceptions.RequestException: 尝试到顶仍连不上行情接口
 
     Note:
         重试必须放在这一层。utils.processing.gen_stock_df 是 @st.cache_data 包起来的，
         放在它外面（页面里）的重试会被缓存挡住，第二次点根本不会执行。
     """
     fetch, kwargs = _resolve_fetcher(ak_params)
-    for attempt in range(1, FETCH_ATTEMPTS + 1):
+    for attempt in range(1, attempts + 1):
         try:
             df = fetch(**kwargs)
             break
         except RETRYABLE_ERRORS as e:
-            if attempt == FETCH_ATTEMPTS:
-                logger.error(f"{ak_params.symbol} 取数失败（已重试 {FETCH_ATTEMPTS} 次）: {type(e).__name__}: {e}")
+            if attempt == attempts:
+                logger.error(f"{ak_params.symbol} 取数失败（已尝试 {attempts} 次）: {type(e).__name__}: {e}")
                 raise
-            delay = FETCH_BACKOFF * attempt
+            delay = retry_delay(attempt)
             logger.warning(
-                f"{ak_params.symbol} 取数第 {attempt} 次失败（{type(e).__name__}: {e}），{delay:.1f}s 后重试"
+                f"{ak_params.symbol} 取数第 {attempt} 次失败（{type(e).__name__}: {e}），" f"{delay / 60:g} 分钟后重试"
             )
 
             time.sleep(delay)

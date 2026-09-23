@@ -10,12 +10,25 @@ import smtplib
 from datetime import datetime
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate
-from typing import List, Optional
+from typing import List, Optional, Tuple
+
+from utils.data import FETCH_ATTEMPTS, RETRYABLE_ERRORS, retry_delay
 
 from .schemas import JobConfig, SignalResult, SmtpConfig
 
 SIGNAL_LABELS = {"BUY": "买入信号", "SELL": "卖出信号", "NONE": "无操作"}
 SIGNAL_COLORS = {"BUY": "#d62728", "SELL": "#2ca02c", "NONE": "#666666"}
+# 预警邮件的标题色。和"买入"那个红是同一个色值，但含义无关 —— 这里只是"出事了"。
+ALERT_COLOR = "#d62728"
+
+# 任务可能失败的环节。预警邮件和 runs 表的 message 都用这套说法，所以定义在这里，
+# runner 直接引用，免得同一句中文在两处各写一遍、日后改一处漏一处。
+STAGE_FETCH = "取数并判定信号"
+STAGE_NOTIFY = "发送通知"
+
+# 取数失败后的退避节奏，形如 "1 / 2 / 4"。从 utils/data.py 的常量算出来而不是写死，
+# 免得那边调了退避、邮件里还说着旧数字。
+RETRY_SCHEDULE = " / ".join(f"{retry_delay(n) / 60:g}" for n in range(1, FETCH_ATTEMPTS))
 
 IMAGE_CID = "signal-chart.png"
 
@@ -138,11 +151,7 @@ def render_signal_html(job: JobConfig, result: SignalResult, triggered_at: datet
     if note:
         rows.append(("说明", html.escape(note)))
 
-    table_rows = "".join(
-        f'<tr><td style="padding:6px 12px;border-bottom:1px solid #eee;color:#666;">{html.escape(k)}</td>'
-        f'<td style="padding:6px 12px;border-bottom:1px solid #eee;">{v}</td></tr>'
-        for k, v in rows
-    )
+    table_rows = _render_table(rows)
 
     return f"""<html><body style="font-family:-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#222;">
   <h2 style="margin:0 0 4px;color:{color};">{html.escape(job.symbol)} {html.escape(label)}</h2>
@@ -157,6 +166,85 @@ def render_signal_html(job: JobConfig, result: SignalResult, triggered_at: datet
     实际成交价会落在次日开盘附近。本邮件由回测逻辑自动生成，不构成投资建议。
   </p>
 </body></html>"""
+
+
+def build_alert_subject(job: JobConfig, error: BaseException) -> str:
+    """预警邮件主题，形如 [股票监控] 任务失败 600519 Ma ConnectionError
+
+    带上异常类型：收件箱列表里就能看出是"接口连不上"还是"代码出了问题"。
+    """
+    return f"[股票监控] 任务失败 {job.symbol} {job.strategy} {type(error).__name__}"
+
+
+def retry_note(error: BaseException, stage: str) -> str:
+    """这次失败之前到底重试没重试
+
+    只有取数那一层有重试（utils/data.py::fetch_stock_df），而且只重试连接类和解析类
+    异常。所以"重试过但仍然失败"= 失败在取数阶段 + 异常属于可重试类型；其余都是没
+    重试过的意外异常。邮件里必须分清楚，否则看到失败会以为程序压根没做重试。
+    """
+    if stage != STAGE_FETCH or not isinstance(error, RETRYABLE_ERRORS):
+        return "不属于可重试类型（连接/解析类），未做重试，重试也不会好转"
+    return f"连接/解析类错误，取数已尝试 {FETCH_ATTEMPTS} 次（退避 {RETRY_SCHEDULE} 分钟）后仍失败"
+
+
+def render_alert_html(
+    job: JobConfig,
+    error: BaseException,
+    stage: str,
+    trigger: str,
+    failed_at: datetime,
+) -> str:
+    """拼失败预警邮件的正文
+
+    和信号邮件不同：**不带图、不带策略信息**。预警要的是尽快送到并说清哪儿坏了，
+    画一张 matplotlib 图要几百毫秒，而出问题时策略参数是什么并不重要。
+
+    Args:
+        job (JobConfig): 任务配置
+        error (BaseException): 导致失败的异常
+        stage (str): 失败发生在哪个环节，见 STAGE_FETCH / STAGE_NOTIFY
+        trigger (str): cron / manual
+        failed_at (datetime): 失败时间
+
+    Returns:
+        str: HTML 正文
+    """
+    rows = [
+        ("任务", html.escape(job.name)),
+        ("股票代码", html.escape(job.symbol)),
+        ("失败阶段", html.escape(stage)),
+        ("异常", html.escape(f"{type(error).__name__}: {error}")),
+        ("重试情况", html.escape(retry_note(error, stage))),
+        ("触发方式", html.escape("定时" if trigger == "cron" else trigger)),
+        ("cron", f"<code>{html.escape(job.cron)}</code>"),
+    ]
+
+    return f"""<html><body style="font-family:-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#222;">
+  <h2 style="margin:0 0 4px;color:{ALERT_COLOR};">任务执行失败 · {html.escape(job.symbol)}</h2>
+  <p style="margin:0 0 16px;color:#888;font-size:13px;">
+    任务 {html.escape(job.name)} · 失败时间 {failed_at:%Y-%m-%d %H:%M:%S}
+  </p>
+  <table style="border-collapse:collapse;font-size:14px;min-width:360px;">{_render_table(rows)}</table>
+  <p style="margin:18px 0 0;color:#aaa;font-size:12px;">
+    这条预警只发给「邮件设置」里的默认收件地址，不受任务自己的收件人影响 ——
+    出问题的很可能正是任务那份配置。连续出现同一种异常只发第一封，
+    任务恢复正常后再失败会重新提醒。
+  </p>
+</body></html>"""
+
+
+def _render_table(rows: List[Tuple[str, str]]) -> str:
+    """把 (标签, 已转义的 HTML 值) 列表渲染成表格行
+
+    样式全部写成行内 style：邮件客户端会剥掉 <style> 和 class。
+    调用方负责把值转义好 —— 标签是从代码里写死的，值才可能是外部输入。
+    """
+    return "".join(
+        f'<tr><td style="padding:6px 12px;border-bottom:1px solid #eee;color:#666;">{html.escape(k)}</td>'
+        f'<td style="padding:6px 12px;border-bottom:1px solid #eee;">{v}</td></tr>'
+        for k, v in rows
+    )
 
 
 def _fmt_price(price: Optional[float]) -> str:
