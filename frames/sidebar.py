@@ -23,6 +23,11 @@ DEFAULT_COMMISSION = 10.0
 # 但 BacktraderParams 里得有这个字段，而且它**参与缓存键** —— 得是个定值，
 # 否则每轮 rerun 都可能端出不同的 stake、白白错过缓存。
 DEFAULT_STAKE = 100
+# 「详细模式」关着时用的本金。那一档的本金只是**下限**：run_backtrader 会按行情把它抬到
+# "最贵那根 bar 也买得起一手"之上（见 utils/processing.full_position_cash），所以它
+# **不参与"能不能成交"的判断** —— 填小了的唯一后果是全仓的绝对金额小一点。
+# 同样参与缓存键，得是定值。
+DEFAULT_CASH = 100000.0
 
 
 def commission_fee_of(per_ten_thousand: float) -> float:
@@ -93,11 +98,19 @@ def backtrader_selector_ui() -> BacktraderParams:
     st.sidebar.markdown("# 回测配置")
     start_date = st.sidebar.date_input("回测开始日期", years_ago(DEFAULT_YEARS))
     end_date = st.sidebar.date_input("回测结束日期", datetime.datetime.today())
-    start_cash = st.sidebar.number_input("初始资金", min_value=0, value=100000, step=10000)
-    # 默认关。关着的时候只有三行是必答的（区间、本金），免佣、按可用资金全仓买入 ——
-    # 想知道"这个策略到底行不行"，这几个数就够了；佣金和股数是调参时才关心的。
+    # 默认关。关着的时候只有区间是必答的，其余全按最省事的一套来：免佣、按可用资金全仓
+    # 买入、本金按行情给足 —— 想知道"这个策略到底行不行"，这几个数就够；本金、佣金和股数
+    # 都是调参时才关心的。
     detailed = st.sidebar.toggle("详细模式", value=False)
     if detailed:
+        start_cash = st.sidebar.number_input(
+            "初始资金",
+            min_value=0,
+            value=int(DEFAULT_CASH),
+            step=10000,
+            help="这一档填多少就是多少：本金不够一手时那笔单子根本不会下出去，"
+            "结果会变成「一笔都不成交、指标全 0」。关掉详细模式则由系统按行情给足",
+        )
         # format 必须显式写，而且要和 step 对齐：Streamlit 对 float 的默认格式是 "%0.2f"
         # （streamlit/elements/widgets/number_input.py 里是 `format = "%d" if int_value else "%0.2f"`），
         # 显示精度比 step 粗的话，按钮每下都在动、只是看不出来 —— 这个坑在佣金这个框上真踩过。
@@ -114,9 +127,10 @@ def backtrader_selector_ui() -> BacktraderParams:
         commission_fee = commission_fee_of(commission)
         stake = st.sidebar.number_input("每次交易股数", min_value=0, value=DEFAULT_STAKE, step=10)
     else:
-        # 收起时那两个框**不渲染**，所以值只能在这里定死 —— 页面上看不见的东西
+        # 收起时那三个框**不渲染**，所以值只能在这里定死 —— 页面上看不见的东西
         # 不该还在背后起作用（比如上次打开详细模式时改过的 stake 留在 session_state 里）。
-        st.sidebar.caption("佣金 0 · 按可用资金全仓买入")
+        st.sidebar.caption("佣金 0 · 按可用资金全仓买入 · 本金自动给足（不影响能否成交）")
+        start_cash = DEFAULT_CASH
         commission_fee = 0.0
         stake = DEFAULT_STAKE
     return BacktraderParams(

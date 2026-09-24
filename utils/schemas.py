@@ -32,7 +32,9 @@ class BacktraderParams(BaseModel):
     """BacktraderParams 模型
 
     full_position 对应侧边栏的「详细模式」开关（关闭时是它）：为 True 时按可用资金
-    全仓买入，commission_fee 与 stake 都被忽略（侧边栏压根不渲染那两个框、直接填 0）。
+    全仓买入，commission_fee 与 stake 都被忽略（侧边栏压根不渲染那几个框、直接填 0），
+    start_cash 也只是个下限 —— run_backtrader 会按行情把它抬到"买得起一手"之上，
+    免得本金反过来决定有没有成交（见 utils/processing.full_position_cash）。
 
     这个字段必须进模型，不能只当成一个页面状态：run_backtrader 是 @st.cache_data
     包起来的，它的缓存键来自 model_hash_func，读不到的字段就等于没参与计算 ——

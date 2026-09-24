@@ -11,6 +11,7 @@ from streamlit.testing.v1 import AppTest
 
 from frames.sidebar import (
     COMMISSION_IN_TEN_THOUSAND,
+    DEFAULT_CASH,
     DEFAULT_COMMISSION,
     DEFAULT_STAKE,
     commission_fee_of,
@@ -57,7 +58,7 @@ class CommissionUnitTest(unittest.TestCase):
 
 
 class DetailedModeTest(unittest.TestCase):
-    """「详细模式」开关：关着 = 免佣 + 全仓，开着才给佣金和股数两个框"""
+    """「详细模式」开关：关着 = 免佣 + 全仓 + 本金给足，开着才给本金/佣金/股数三个框"""
 
     def setUp(self):
         self.at = AppTest.from_string(_SIDEBAR_SCRIPT)
@@ -75,21 +76,25 @@ class DetailedModeTest(unittest.TestCase):
         return None
 
     def test_plain_mode_is_the_default(self):
-        """默认关着：佣金 0、全仓，那两个框根本不渲染"""
+        """默认关着：佣金 0、全仓、本金走 DEFAULT_CASH，那三个框根本不渲染"""
         toggle = self.at.toggle[0]
         self.assertFalse(toggle.value, "详细模式默认必须是关的")
         self.assertEqual(self.params()["commission_fee"], 0.0)
         self.assertTrue(self.params()["full_position"])
+        self.assertEqual(self.params()["start_cash"], DEFAULT_CASH)
+        self.assertIsNone(self.input_of("初始资金"), "关着的时候不该出现本金框")
         self.assertIsNone(self.input_of("佣金（万分之）"), "关着的时候不该出现佣金框")
         self.assertIsNone(self.input_of("每次交易股数"), "关着的时候不该出现股数框")
         self.assertIn("佣金 0", " ".join(c.value for c in self.at.caption))
 
-    def test_detailed_mode_restores_the_two_inputs(self):
-        """打开：佣金按万10 换算成 0.001 透传，股数用默认值，全仓关掉"""
+    def test_detailed_mode_restores_the_three_inputs(self):
+        """打开：本金按默认值透传，佣金按万10 换算成 0.001，股数用默认值，全仓关掉"""
         self.at.toggle[0].set_value(True).run()
         self.assertEqual(list(self.at.exception), [])
+        self.assertIsNotNone(self.input_of("初始资金"))
         self.assertIsNotNone(self.input_of("佣金（万分之）"))
         self.assertIsNotNone(self.input_of("每次交易股数"))
+        self.assertEqual(self.params()["start_cash"], DEFAULT_CASH)
         self.assertEqual(self.params()["commission_fee"], commission_fee_of(DEFAULT_COMMISSION))
         self.assertEqual(self.params()["commission_fee"], 0.001)
         self.assertEqual(self.params()["stake"], DEFAULT_STAKE)
@@ -97,18 +102,26 @@ class DetailedModeTest(unittest.TestCase):
         self.assertEqual([c.value for c in self.at.caption], [], "打开后那句说明就该收起来")
 
     def test_turning_the_toggle_back_off_forgets_the_hidden_inputs(self):
-        """改过股数再关掉开关，stake 必须回到默认值
+        """改过本金和股数再关掉开关，两个值都必须回到默认值
 
-        关掉时那两个框不渲染，值只能在侧边栏里定死。要是直接从 session_state 里读
+        关掉时那三个框不渲染，值只能在侧边栏里定死。要是直接从 session_state 里读
         上一轮留下的 500，页面上看不见它、回测却还按 500 股在跑 —— 而 full_position
         分支压根不看 stake，所以连回测结果都不会变，静默地错。
+
+        本金更绕一层：关掉后 run_backtrader 会拿它当**下限**去兜底（见
+        full_position_cash），留下的 100 本身不会坏事；但页面上那句说明写的是
+        「本金自动给足」，实际却把一个看不见的旧值传了下去，回测里全仓的绝对金额
+        跟着变 —— 同一个开关状态、两次不同的结果。
         """
         self.at.toggle[0].set_value(True).run()
         self.input_of("每次交易股数").set_value(500).run()
+        self.input_of("初始资金").set_value(100).run()
         self.assertEqual(self.params()["stake"], 500, "前置条件：这一轮确实改成了 500")
+        self.assertEqual(self.params()["start_cash"], 100, "前置条件：这一轮确实改成了 100")
 
         self.at.toggle[0].set_value(False).run()
         self.assertEqual(list(self.at.exception), [])
         self.assertEqual(self.params()["stake"], DEFAULT_STAKE)
+        self.assertEqual(self.params()["start_cash"], DEFAULT_CASH)
         self.assertEqual(self.params()["commission_fee"], 0.0)
         self.assertTrue(self.params()["full_position"])

@@ -22,7 +22,7 @@ from streamlit.testing.v1 import AppTest
 from utils import processing
 from utils.data import FETCH_ATTEMPTS, MarketData, to_backtrader_df
 from utils.labels import N_METRICS
-from utils.processing import _cached_market_data, run_backtrader
+from utils.processing import LOT_SIZE, _cached_market_data, full_position_cash, run_backtrader
 from utils.schemas import AkshareParams, BacktraderParams, StrategyBase
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -366,3 +366,50 @@ class FullPositionTest(unittest.TestCase):
             fixed["dd"].iloc[0] * 5,
             "全仓的回撤没比固定股数大，八成是两边用了同一个 sizer",
         )
+
+    def test_tiny_capital_still_trades(self):
+        """本金小到买不起一手，也不能变成「一笔都不成交、指标全 0」
+
+        全仓的股数是 `int(cash * headroom / close / 100) * 100`，本金不够一手就返回
+        0 股，而 0 股的委托**根本不会被创建**（见 FullPositionSizer）—— 于是"能不能
+        成交"反过来由本金决定：同一段行情、同一个策略，只因为本金填小了，表格就全 0，
+        还不报错。run_backtrader 因此在 full_position 时把本金兜到"最贵那根 bar 也买得
+        起一手"之上。
+
+        实测（2026-09-24，200 根正弦行情、maperiod=15，一手要 1300）：本金 100 兜到
+        1326.53 之后成交 5 笔 —— 和本金 100 万成交的笔数一模一样；不兜底时这里全是 0。
+        """
+        broke = run_backtrader(self.df, self.strategy, self.bt(start_cash=100, full_position=True))
+
+        self.assertNotEqual(broke["return"].iloc[0], 0.0, "本金买不起一手就一笔都不成交了")
+        self.assertNotEqual(broke["dd"].iloc[0], 0.0, "没成交就没有回撤 —— 这条也在报「一笔都没成交」")
+
+    def test_detailed_mode_keeps_the_capital_you_typed(self):
+        """兜底只管「详细模式」关着那一档；打开时填多少就是多少
+
+        那一档本金和股数都是用户自己填的，"不够一手"是他填出来的结果，不该被悄悄改掉
+        —— 改了的话页面上那个数就成了摆设。侧边栏「初始资金」的 help 里也写了这件事。
+        """
+        fixed = run_backtrader(self.df, self.strategy, self.bt(start_cash=100, full_position=False))
+
+        self.assertEqual(
+            set(fixed.iloc[0][-3:]),
+            {0.0},
+            "本意是「固定 100 股 + 本金 100 元 → 一手都买不起、指标全 0」，结果不是",
+        )
+
+    def test_full_position_cash_covers_one_lot(self):
+        """兜底的本金必须够买最贵那根 bar 上的一手
+
+        要取**最贵**那根而不是第一根：价格一路上涨的话，按第一根算出来的本金到后面就
+        买不起了，又回到"后面几笔全被拒"的老问题上。
+        """
+        dearest = float(self.df["close"].max())
+
+        self.assertGreaterEqual(
+            full_position_cash(self.df),
+            dearest * LOT_SIZE,
+            "兜底本金买不起最贵那根 bar 上的一手，等于没兜",
+        )
+        # 空表不能抛：run_backtrader 里是先算本金再跑 cerebro，取数失败的空表也走这条路
+        self.assertEqual(full_position_cash(self.df.iloc[:0]), 0.0)

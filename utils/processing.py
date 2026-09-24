@@ -18,6 +18,33 @@ logging.getLogger("streamlit.runtime.scriptrunner_utils").setLevel(logging.ERROR
 # 但委托手数不该受影响。
 LOT_SIZE = 100
 
+# 全仓买入时留的余量。市价单要到**下一根 bar 开盘**才成交，而股数是按当根 bar 的收盘价
+# 算的 —— 第二天跳空就买不起了，backtrader 会把这笔单子静默作废。见 FullPositionSizer。
+FULL_POSITION_HEADROOM = 0.98
+
+
+def full_position_cash(stock_df: pd.DataFrame) -> float:
+    """全仓买入时「买得起一手」所需的本金下限
+
+    全仓的股数是 `cash * headroom / close` 按手截断的，本金不够一手就返回 0 股，
+    而 0 股的委托**根本不会被创建**（见 FullPositionSizer）—— 于是本金能反过来决定
+    「这一单到底发没发生」。把本金抬到"窗口内最贵那根 bar 上也买得起一手"，这条依赖
+    就断了：便宜标的照旧全仓，贵标的（比如一手十几万的茅台）也不会因为本金填小了
+    而一笔都不成交。
+
+    和 monitor/signals.py::_build_cerebro 是同一个套路 —— 那边定死本金也是为了不让
+    本金改变信号，理由写在它的 docstring 里。
+
+    Args:
+        stock_df (pd.DataFrame): 已由 utils.data.to_backtrader_df 规范化（要有 close 列）
+
+    Returns:
+        float: 本金下限。空表返回 0，调用方拿 max(用户填的, 这个值) 兜底
+    """
+    if stock_df.empty:
+        return 0.0
+    return float(stock_df["close"].max()) * LOT_SIZE / FULL_POSITION_HEADROOM
+
 
 def model_hash_func(x):
     return x.model_dump()
@@ -113,11 +140,15 @@ class FullPositionSizer(bt.Sizer):
     价格跌到买得起一手就成交。实测过：本金 1000、价格从 12 掉到 4，
     便宜段买进了 200 股，没有卡死。
 
-    副作用是资金不够一手时回测**一笔都不成交**，指标全 0（metric_of 会把
-    None 收成 0），不报错。这是对的 —— 本来就买不起。
+    但"每根 bar 都重试"只是不卡死，不等于没有代价：本金一直不够一手，整个回测就
+    **一笔都不成交、指标全 0**（metric_of 会把 None 收成 0），还不报错 —— 同一段
+    行情、同一个策略，只因为本金填小了就成了"这策略不行"。所以**页面侧不让它有机会
+    发生**：run_backtrader 在 full_position 时用 full_position_cash 把本金兜到
+    "最贵那根 bar 也买得起一手"之上。这个 0 股分支留着当护栏（直接调这个 sizer
+    的场合没走那层兜底）。
     """
 
-    params = (("headroom", 0.98),)
+    params = (("headroom", FULL_POSITION_HEADROOM),)
 
     def _getsizing(self, comminfo, cash, data, isbuy):
         if not isbuy:
@@ -138,7 +169,8 @@ def run_backtrader(stock_df: pd.DataFrame, strategy: StrategyBase, bt_params: Ba
             （英文列名 + DatetimeIndex）
         strategy (StrategyBase): 策略名称和参数
         bt_params (BacktraderParams): 回测参数。full_position 为真时按可用资金全仓
-            买入、stake 被忽略（侧边栏那个开关关掉时的样子，见 FullPositionSizer）
+            买入，stake 被忽略（侧边栏那个开关关掉时的样子，见 FullPositionSizer）；
+            本金也会被抬到"买得起一手"之上，免得本金反过来决定有没有成交
 
     Returns:
         pd.DataFrame: 回测结果
@@ -151,7 +183,12 @@ def run_backtrader(stock_df: pd.DataFrame, strategy: StrategyBase, bt_params: Ba
     # analyzer 的结果，不调 cerebro.plot()，这些 observer 每根 bar 都要跑一遍。
     cerebro = bt.Cerebro(stdstats=False)
     cerebro.adddata(data)
-    cerebro.broker.setcash(bt_params.start_cash)
+    # 本金：详细模式打开时就是用户填的那个数，照原样用；关着时（full_position）
+    # 按行情兜底抬到"最贵那根 bar 也买得起一手"，让"能不能成交"只由策略和行情决定
+    cash = bt_params.start_cash
+    if bt_params.full_position:
+        cash = max(cash, full_position_cash(stock_df))
+    cerebro.broker.setcash(cash)
     cerebro.broker.setcommission(commission=bt_params.commission_fee)
     # 两种下单方式二选一。佣金不在这里分支：全仓那档由侧边栏直接把 commission_fee
     # 填成 0 传进来，这里照传即可
