@@ -21,9 +21,12 @@ MaCross:
     step: 5
 
 # 注意 max 是 range() 的上界，取不到：min 20 max 26 step 5 得到的是 [20, 25]。
-# 六项相乘就是一次回测的组数，上面 MaCross 是 2×2=4 组，这里是 16 组，
-# 每加一档都要乘进总数里 —— utils/processing.py 是单进程跑的
-BollRsiAdx:
+# 四项相乘就是一次回测的组数，上面 MaCross 是 2×2=4 组，这里是 2×2×1×4=16 组，
+# 每加一档都要乘进总数里 —— utils/processing.py 是单进程跑的。
+#
+# rsi_threshold 的区间比另外几项宽：这个策略只有"布林带"和"RSI"两个条件，
+# 门槛定在 30 时三年窗口里约四成一笔都不成交，用户能拧的就这一颗旋钮
+BollRsi:
   -
     name: bb_period
     type: int
@@ -46,17 +49,5 @@ BollRsiAdx:
     name: rsi_threshold
     type: int
     min: 25
-    max: 31
-    step: 5
-  -
-    name: adx_period
-    type: int
-    min: 14
-    max: 15
-    step: 1
-  -
-    name: adx_threshold
-    type: int
-    min: 15
-    max: 21
+    max: 41
     step: 5

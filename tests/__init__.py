@@ -14,7 +14,7 @@ from importlib import import_module
 
 # 用例类名 -> 它所在的模块（相对本包）
 _STRATEGY_TESTS = {
-    "BollRsiAdxStrategyTest": ".boll_rsi_adx_test",
+    "BollRsiStrategyTest": ".boll_rsi_test",
     "MaStrategyTest": ".ma_test",
     "MaCrossStrategyTest": ".macross_test",
 }

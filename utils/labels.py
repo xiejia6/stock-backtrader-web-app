@@ -14,8 +14,6 @@ PARAM_LABELS = {
     "bb_devfactor": "布林带倍数",
     "rsi_period": "RSI 周期",
     "rsi_threshold": "RSI 阈值",
-    "adx_period": "ADX 周期",
-    "adx_threshold": "ADX 阈值",
 }
 
 METRIC_LABELS = {
@@ -35,7 +33,7 @@ LABELS = {**PARAM_LABELS, **METRIC_LABELS}
 STRATEGY_LABELS = {
     "Ma": "单均线",
     "MaCross": "双均线交叉",
-    "BollRsiAdx": "周布林+RSI+ADX",
+    "BollRsi": "周布林+RSI",
 }
 
 PERIOD_LABELS = {

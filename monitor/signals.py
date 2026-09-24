@@ -14,7 +14,7 @@ from typing import Dict, List, Type
 import backtrader as bt
 import pandas as pd
 
-from strategy import BollRsiAdxStrategy, MaCrossStrategy, MaStrategy
+from strategy import BollRsiStrategy, MaCrossStrategy, MaStrategy
 from strategy.base import BaseStrategy
 from utils.feeds import FastPandasData
 
@@ -25,7 +25,7 @@ from .schemas import Overlay, SignalResult, TradePoint
 STRATEGIES: Dict[str, Type[BaseStrategy]] = {
     "Ma": MaStrategy,
     "MaCross": MaCrossStrategy,
-    "BollRsiAdx": BollRsiAdxStrategy,
+    "BollRsi": BollRsiStrategy,
 }
 
 # 信号判定不关心仓位大小和收益，所以资金和股数不开放给用户配：
