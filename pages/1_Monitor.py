@@ -39,18 +39,23 @@ SMTP_PRESETS = {
     "阿里云企业邮箱": ("smtp.qiye.aliyun.com", 465, True),
 }
 
-# 常用的几个触发点，省得手写 cron。键是给人看的说明，值是 5 段式表达式。
-# 四个都设在开盘/收盘点位之后 5 分钟，而不是正好卡在 09:30 / 11:30 / 13:00 / 15:00：
-# 那一刻对应的 bar 还没走完（收盘那根要等收盘价定稿），拿它判出来的信号当天会反复翻转。
-CRON_PRESETS = {
-    "上午开盘（09:35）": "35 9 * * 1-5",
-    "上午收盘（11:35）": "35 11 * * 1-5",
-    "下午开盘（13:05）": "5 13 * * 1-5",
-    "下午收盘（15:05）": "5 15 * * 1-5",
-}
-CUSTOM_CRON = "自定义（选这个后直接改下面的表达式）"
-# 新建任务时的默认触发点：A 股下午收盘后，工作日
-DEFAULT_CRON_PRESET = "下午收盘（15:05）"
+# 新建任务时的默认触发点：工作日 18:05。依据是 baostock 公布的入库时刻表 ——
+# 当天日K **17:30** 才入库、复权因子 **18:00** 才入库（我们默认用前复权，所以取 18:00 之后）。
+DEFAULT_CRON = "5 18 * * 1-5"
+
+# 触发时间的说明。原来这里有一组 09:35 / 11:35 / 13:05 / 15:05 的常用预设，**全删了**：
+# 它们建立在「盘中能拿到当天那根 bar」之上，而这个前提是错的 —— 实测 2026-09-24 13:39
+# （交易日盘中）取 000001 日线，最后一根还是 09-23。四个预设判的都是**前一个交易日**的
+# 收盘，信号整整慢一天，而且 15:05 那个也躲不掉（日K 要 17:30 才入库）。
+# 既然正确的触发点随数据周期变（日线 17:30 / 复权 18:00 / 周线周六 17:30 / 月线次月1号 17:30），
+# 一组固定的预设本来也给不出通用值，索性去掉，把时刻表写进 help 让人自己填。
+CRON_HELP = (
+    "行情不是一收盘就有。按baostock公布的入库时刻表：当天日K **17:30** 入库、"
+    "复权因子 **18:00** 入库（默认用前复权，所以取18:00之后）、周K要等 **周六17:30**、"
+    "月K要等 **次月1号17:30**。默认设在工作日18:05。\n\n"
+    "**盘中跑拿到的是前一个交易日的bar**（实测交易日13:39取日线，最后一根还是昨天），"
+    "信号会慢一天，所以别把时间设在盘中。"
+)
 
 store.init_db()
 # 本地 `streamlit run` 时调度器随首个页面加载启动；Docker 走 serve.py 提前启动
@@ -64,14 +69,6 @@ def strategy_defaults(name: str) -> Dict[str, Any]:
     类上调用会抛 "missing 1 required positional argument: 'self'"。
     """
     return {k: v for k, v in STRATEGIES[name].params._getitems() if k != "printlog"}
-
-
-def cron_preset_of(expression: str) -> str:
-    """反查这条 cron 对应哪个预设，没有匹配的就是自定义"""
-    for label, value in CRON_PRESETS.items():
-        if value == expression:
-            return label
-    return CUSTOM_CRON
 
 
 def index_of(options, value, default: int = 0) -> int:
@@ -95,18 +92,6 @@ def widget_key(field: str, target: Any, nonce: int) -> str:
     不会再读到上一次输入的残留值。
     """
     return f"job_{target}_{nonce}_{field}"
-
-
-def apply_cron_preset(target: Any, nonce: int) -> None:
-    """选了 cron 预设就把表达式填进下面的输入框
-
-    必须写成 on_change 回调：表达式输入框一旦有了 key，它的 session_state
-    就归用户所有，再改 value= 是无效的。
-    """
-    preset = st.session_state[widget_key("cron_preset", target, nonce)]
-    expression = CRON_PRESETS.get(preset)
-    if expression:
-        st.session_state[widget_key("cron", target, nonce)] = expression
 
 
 def signal_label(signal: Optional[str]) -> str:
@@ -149,7 +134,7 @@ def render_job_form(job: Optional[JobConfig], nonce: int) -> None:
     editing = job is not None
 
     # 策略和 cron 放在 form 外面。form 内的控件改动要等提交才生效，
-    # 放里面会导致「切换策略后参数输入框不跟着变」「选预设填不进 cron」。
+    # 放里面会导致「切换策略后参数输入框不跟着变」。
     # format_func 只改显示，返回的仍是 Ma / MaCross —— 这个键要拼成类名。
     strategy_key = st.selectbox(
         "策略",
@@ -161,25 +146,12 @@ def render_job_form(job: Optional[JobConfig], nonce: int) -> None:
     )
 
     st.markdown("**触发时间**")
-    current_cron = job.cron if editing else CRON_PRESETS[DEFAULT_CRON_PRESET]
-    col_preset, col_cron = st.columns([1, 2])
-    with col_preset:
-        st.selectbox(
-            "常用预设",
-            [CUSTOM_CRON] + list(CRON_PRESETS),
-            index=index_of([CUSTOM_CRON] + list(CRON_PRESETS), cron_preset_of(current_cron)),
-            key=widget_key("cron_preset", target, nonce),
-            on_change=apply_cron_preset,
-            args=(target, nonce),
-        )
-    with col_cron:
-        cron = st.text_input(
-            "cron 表达式（分 时 日 月 周，按 Asia/Shanghai）",
-            value=current_cron,
-            key=widget_key("cron", target, nonce),
-            help="设在交易时段内的话，行情接口返回的当天 bar 收盘前一直在变，"
-            "信号可能在当天反复翻转；收盘后（如默认的 15:30）判定更稳。",
-        )
+    cron = st.text_input(
+        "cron 表达式（分 时 日 月 周，按 Asia/Shanghai）",
+        value=job.cron if editing else DEFAULT_CRON,
+        key=widget_key("cron", target, nonce),
+        help=CRON_HELP,
+    )
 
     with st.form(f"job_form_{target}_{nonce}"):
         col1, col2, col3 = st.columns(3)

@@ -59,9 +59,10 @@ class JobConfig(BaseModel):
     strategy: str = "Ma"
     params: Dict[str, Any] = Field(default_factory=dict)
     # 5 段式 cron（分 时 日 月 周），按 Asia/Shanghai 解释。
-    # 默认与 pages/1_Monitor.py 的「下午收盘（15:05）」预设一致，这样没显式配 cron
-    # 的任务在编辑页里认得出预设，而不是显示成「自定义」
-    cron: str = "5 15 * * 1-5"
+    # 默认与 pages/1_Monitor.py 的 DEFAULT_CRON 一致：工作日 18:05，也就是当天日K（17:30）
+    # 和复权因子（18:00）**都入库之后**。不能提前到盘中 —— baostock 盘中只给到前一个交易日
+    # 的 bar（实测交易日 13:39 取日线，最后一根还是昨天），那样判出来的信号会慢一天。
+    cron: str = "5 18 * * 1-5"
     # signal: 只有出现新买卖信号才发信；always: 每次执行都发（日报）
     notify_mode: Literal["signal", "always"] = "signal"
     # 该任务的收件地址。为空时回退到 SmtpConfig.recipients（全局默认收件人），
