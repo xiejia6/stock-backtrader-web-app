@@ -1,42 +1,65 @@
+"""回测结果图：净值曲线
+
+这里原来画的是「参数对比图」—— x 轴是参数组合、y 轴是收益率/回撤/夏普三条线。换成
+净值曲线（x 轴是回测时间）是因为参数组合之间的横向比较看表格就够了，而"这个收益率是
+怎么走出来的"表格给不了：同样是 +20%，一路平稳和中间腰斩过一半是两回事。
+
+累计收益率，不是表格里那个**年化**收益率（年化由 backtrader 的 Returns 分析器给出，
+两者数值不等，见 utils/labels.py）。
+"""
+
 import pandas as pd
 from pyecharts import options as opts
 from pyecharts.charts import Line
 
-from utils.labels import METRIC_PRECISION, N_METRICS, display_name
+from utils.labels import METRIC_PRECISION, display_name
 
 
-def draw_result_line(df: pd.DataFrame, n_scors: int = N_METRICS) -> Line:
-    params_columns = df.columns[:-n_scors]
-    scores_columns = df.columns[-n_scors:]
-    x_data = (
-        df[params_columns]
-        .apply(
-            lambda x: "\n".join([f"{display_name(name)}={value}" for name, value in zip(params_columns, x)]),
-            axis=1,
-        )
-        .values.tolist()
-    )
-    line = (
+def draw_equity_curve(curve: pd.DataFrame) -> Line:
+    """净值曲线：x 轴是回测时间，y 轴是累计收益率(%)
+
+    Args:
+        curve (pd.DataFrame): run_equity_curve 的返回值（DatetimeIndex + value /
+            cum_return 两列）
+
+    Returns:
+        Line: pyecharts 折线图
+    """
+    x_data = [d.strftime("%Y-%m-%d") for d in curve.index]
+    # 原始值是 float64，不截断的话 tooltip 会显示成 -17.470363289467
+    values = [round(v, METRIC_PRECISION) for v in curve["cum_return"].tolist()]
+    y_name = display_name("cum_return")
+
+    return (
         Line()
         .add_xaxis(x_data)
+        .add_yaxis(
+            y_name,
+            values,
+            is_symbol_show=False,
+            label_opts=opts.LabelOpts(is_show=False),
+            markline_opts=opts.MarkLineOpts(
+                # 0% 那条分界线：曲线在上面就是赚的、下面就是亏的
+                data=[opts.MarkLineItem(y=0, name="盈亏分界")],
+                linestyle_opts=opts.LineStyleOpts(type_="dashed", width=1),
+                label_opts=opts.LabelOpts(is_show=False),
+            ),
+        )
         .set_global_opts(
             tooltip_opts=opts.TooltipOpts(trigger="axis"),
-            # 三个指标量纲不同（收益率/回撤是百分数，夏普无量纲），默认只显示一条
-            legend_opts=opts.LegendOpts(selected_mode="single"),
+            # 只有一条线，图例占地方
+            legend_opts=opts.LegendOpts(is_show=False),
+            xaxis_opts=opts.AxisOpts(type_="category", axislabel_opts=opts.LabelOpts(font_size=10)),
+            yaxis_opts=opts.AxisOpts(
+                name=y_name,
+                is_scale=True,
+                axislabel_opts=opts.LabelOpts(formatter="{value}%"),
+                splitline_opts=opts.SplitLineOpts(is_show=True, linestyle_opts=opts.LineStyleOpts(opacity=0.3)),
+            ),
+            # 三年日线有 700 多个点，不给缩放就是糊成一片
+            datazoom_opts=[
+                opts.DataZoomOpts(type_="inside", range_start=0, range_end=100),
+                opts.DataZoomOpts(type_="slider", pos_top="92%", range_start=0, range_end=100),
+            ],
         )
     )
-    for col in scores_columns:
-        # 原始值是 float64，不截断的话 tooltip / 标签会显示成 0.03303148642689645
-        values = [None if v is None else round(v, METRIC_PRECISION) for v in df[col].values.tolist()]
-        line.add_yaxis(display_name(col), values)
-    line.set_series_opts(
-        label_opts=opts.LabelOpts(is_show=False),
-        markpoint_opts=opts.MarkPointOpts(
-            data=[
-                opts.MarkPointItem(type_="max", name="最大值"),
-                opts.MarkPointItem(type_="min", name="最小值"),
-            ]
-        ),
-    )
-
-    return line

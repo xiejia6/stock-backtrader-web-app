@@ -1,4 +1,5 @@
 import logging
+from typing import List
 
 import backtrader as bt
 import backtrader.analyzers as btanalyzers
@@ -160,21 +161,54 @@ class FullPositionSizer(bt.Sizer):
         return int(cash * self.p.headroom / price / LOT_SIZE) * LOT_SIZE
 
 
-@st.cache_data(hash_funcs={StrategyBase: model_hash_func, BacktraderParams: model_hash_func})
-def run_backtrader(stock_df: pd.DataFrame, strategy: StrategyBase, bt_params: BacktraderParams) -> pd.DataFrame:
-    """运行回测
+def _strategy_class(name: str):
+    """按名字取策略类（"Ma" -> strategy.MaStrategy）
+
+    动态导入是历史写法（策略名来自 config/strategy.yaml），原样保留；抽成函数是为了
+    让 run_backtrader 和 run_equity_curve 对同一个坏名字报同一个错。
 
     Args:
-        stock_df (pd.DataFrame): 已由 utils.data.to_backtrader_df 规范化的股票数据
-            （英文列名 + DatetimeIndex）
-        strategy (StrategyBase): 策略名称和参数
-        bt_params (BacktraderParams): 回测参数。full_position 为真时按可用资金全仓
-            买入，stake 被忽略（侧边栏那个开关关掉时的样子，见 FullPositionSizer）；
-            本金也会被抬到"买得起一手"之上，免得本金反过来决定有没有成交
+        name (str): 策略名，不带 Strategy 后缀
 
     Returns:
-        pd.DataFrame: 回测结果
+        type: 策略类
+
+    Raises:
+        ValueError: 名字对应的类不存在
     """
+    try:
+        return getattr(__import__("strategy"), f"{name}Strategy")
+    except (ImportError, AttributeError) as e:
+        logger.error(f"策略导入失败: {e}")
+        raise ValueError(f"无法找到策略: {name}Strategy")
+
+
+def _build_cerebro(stock_df: pd.DataFrame, bt_params: BacktraderParams) -> bt.Cerebro:
+    """建一个已经配好数据、本金、佣金和下单方式的 cerebro
+
+    run_backtrader（扫参数网格）和 run_equity_curve（画单组参数的收益率曲线）都从
+    这里起步 —— 本金兜底那段只有一份实现，两条路才不会跑出对不上的结果。
+
+    Args:
+        stock_df (pd.DataFrame): 已规范化的行情（英文列名 + DatetimeIndex）
+        bt_params (BacktraderParams): 回测参数
+
+    Returns:
+        bt.Cerebro: 还差策略和分析器的引擎
+
+    Raises:
+        ValueError: 回测区间内一根 bar 都没有
+    """
+    # 回测区间和行情没有交集时（比如开始日期填到了最后一根 bar 之后），feed 里一根
+    # bar 都没有，backtrader 跑起来是 `IndexError: array assignment index out of
+    # range`（它往空数组里写日期），看不出是区间填错了。先看一眼，换成一句人话。
+    window = stock_df.loc[bt_params.start_date : bt_params.end_date]
+    if window.empty:
+        raise ValueError(
+            f"回测区间 {bt_params.start_date} ~ {bt_params.end_date} 内没有 K 线"
+            f"（行情是 {stock_df.index[0].date()} ~ {stock_df.index[-1].date()}），换个区间再试"
+        )
+
     # 创建数据源
     data = FastPandasData(dataname=stock_df, fromdate=bt_params.start_date, todate=bt_params.end_date)
 
@@ -196,19 +230,34 @@ def run_backtrader(stock_df: pd.DataFrame, strategy: StrategyBase, bt_params: Ba
         cerebro.addsizer(FullPositionSizer)
     else:
         cerebro.addsizer(bt.sizers.FixedSize, stake=bt_params.stake)
+    return cerebro
+
+
+@st.cache_data(hash_funcs={StrategyBase: model_hash_func, BacktraderParams: model_hash_func})
+def run_backtrader(stock_df: pd.DataFrame, strategy: StrategyBase, bt_params: BacktraderParams) -> pd.DataFrame:
+    """运行回测
+
+    Args:
+        stock_df (pd.DataFrame): 已由 utils.data.to_backtrader_df 规范化的股票数据
+            （英文列名 + DatetimeIndex）
+        strategy (StrategyBase): 策略名称和参数
+        bt_params (BacktraderParams): 回测参数。full_position 为真时按可用资金全仓
+            买入，stake 被忽略（侧边栏那个开关关掉时的样子，见 FullPositionSizer）；
+            本金也会被抬到"买得起一手"之上，免得本金反过来决定有没有成交
+
+    Returns:
+        pd.DataFrame: 回测结果
+    """
+    cerebro = _build_cerebro(stock_df, bt_params)
 
     # 添加分析器
     cerebro.addanalyzer(btanalyzers.SharpeRatio, _name="sharpe", riskfreerate=0.0)
     cerebro.addanalyzer(btanalyzers.DrawDown, _name="drawdown")
     cerebro.addanalyzer(btanalyzers.Returns, _name="returns")
 
-    # 动态导入策略类
-    try:
-        strategy_cli = getattr(__import__("strategy"), f"{strategy.name}Strategy")
-        cerebro.optstrategy(strategy_cli, **strategy.params)
-    except (ImportError, AttributeError) as e:
-        logger.error(f"策略导入失败: {e}")
-        raise ValueError(f"无法找到策略: {strategy.name}Strategy")
+    # 策略参数是网格（config/strategy.yaml 里的 min/max/step 拼出来的 range），
+    # 每组各跑一遍
+    cerebro.optstrategy(_strategy_class(strategy.name), **strategy.params)
 
     # 运行回测
     # maxcpus=1 强制走单进程分支：optstrategy 会把 itertools.product 迭代器存进
@@ -240,3 +289,61 @@ def run_backtrader(stock_df: pd.DataFrame, strategy: StrategyBase, bt_params: Ba
     columns.extend(["return", "dd", "sharpe"])
     par_df = pd.DataFrame(par_list, columns=columns)
     return par_df
+
+
+class EquityRecorder(bt.Analyzer):
+    """每根 bar 记一次账户净值
+
+    backtrader 自己不存净值序列（stdstats=False 之后连 Broker observer 都没有），
+    "收益率随时间怎么走"只能自己记。
+
+    只实现 next() 就够：Analyzer 的 prenext / nextstart 默认就是转调 next()
+    （backtrader/analyzer.py:223-235），所以窗口里第一根 bar 也在内 —— 策略的热身期
+    （minperiod）里它一笔都不会成交，那几根画出来就是平的 0%。
+    """
+
+    def start(self):
+        self.dates: List[str] = []
+        self.values: List[float] = []
+
+    def next(self):
+        self.dates.append(self.strategy.data.datetime.date(0).isoformat())
+        # 收盘时刻的净值：这根 bar 走完之后账户值多少钱
+        self.values.append(float(self.strategy.broker.getvalue()))
+
+
+@st.cache_data(hash_funcs={StrategyBase: model_hash_func, BacktraderParams: model_hash_func})
+def run_equity_curve(stock_df: pd.DataFrame, strategy: StrategyBase, bt_params: BacktraderParams) -> pd.DataFrame:
+    """跑单组参数，返回逐 bar 的净值曲线
+
+    页面上「收益率随时间」那张图用它。**不是**从 run_backtrader 的结果里取的：那边走
+    optstrategy 扫参数网格，只把最后的总指标带回来，逐 bar 的净值在 cerebro.run()
+    返回时就没了；要让网格里每组都记一条，又得多存 20 倍的数据。这里为**一组**参数
+    再跑一遍，几十毫秒，和网格那次一起被缓存住。
+
+    本金、佣金、下单方式都走同一个 _build_cerebro，所以曲线换算出来的收益率和表格里
+    那一行是同一套口径（注意表格列是**年化**收益率，曲线是**累计**收益率，数值不等）。
+
+    Args:
+        stock_df (pd.DataFrame): 已规范化的行情（英文列名 + DatetimeIndex）
+        strategy (StrategyBase): 策略名和**一组**参数值，比如 {"maperiod": 15}。
+            传 range 进来会报错 —— 这里不做参数扫描
+        bt_params (BacktraderParams): 回测参数，同 run_backtrader
+
+    Returns:
+        pd.DataFrame: DatetimeIndex 是每根 bar 的日期，两列：value（净值）与
+            cum_return（相对第一根 bar 的累计收益率，%）
+    """
+    cerebro = _build_cerebro(stock_df, bt_params)
+    cerebro.addstrategy(_strategy_class(strategy.name), **strategy.params)
+    cerebro.addanalyzer(EquityRecorder, _name="equity")
+    strat = cerebro.run(maxcpus=1)[0]
+
+    recorder: EquityRecorder = strat.analyzers.equity
+    value = pd.Series(recorder.values, index=pd.to_datetime(recorder.dates), name="value")
+    if value.empty:
+        # _build_cerebro 已经挡掉了"区间里一根 bar 都没有"，这里只是不让下面的
+        # value.iloc[0] 在别的调用姿势下抛
+        return pd.DataFrame({"value": [], "cum_return": []}, index=pd.DatetimeIndex([]))
+    # 收益率相对**第一根 bar 的净值**算（也就是期初本金），第一点恒为 0
+    return pd.DataFrame({"value": value, "cum_return": (value / value.iloc[0] - 1) * 100})

@@ -1,14 +1,14 @@
 import streamlit as st
 from streamlit_echarts import st_pyecharts
 
-from charts import draw_pro_kline, draw_result_line
+from charts import draw_equity_curve, draw_pro_kline
 from frames import akshare_selector_ui, backtrader_selector_ui, params_selector_ui
 from monitor.scheduler import start_scheduler
 from utils.data import to_backtrader_df
-from utils.labels import METRIC_PRECISION, N_METRICS, display_name, strategy_name
+from utils.labels import METRIC_PRECISION, N_METRICS, combo_label, display_name, strategy_name
 from utils.load import load_strategy
 from utils.logs import logger
-from utils.processing import clear_market_data, gen_market_data, run_backtrader
+from utils.processing import clear_market_data, gen_market_data, run_backtrader, run_equity_curve
 from utils.schemas import AkshareParams, StrategyBase
 
 st.set_page_config(page_title="股票回测", page_icon=":chart_with_upwards_trend:", layout="wide")
@@ -72,11 +72,28 @@ def main():
     st.subheader("策略回测")
     name = st.selectbox("策略", list(strategy_dict.keys()), format_func=strategy_name)
     submitted, params = params_selector_ui(strategy_dict[name])
+    # 表单提交过就把那组参数记下来。下面多了「净值曲线看哪一组」下拉之后必须这么做：
+    # 改那个下拉会触发一次 rerun，而 rerun 里 submitted 又是 False —— 不留住的话，
+    # 点一下下拉，表格和曲线会一起消失。
     if submitted:
+        st.session_state["backtest"] = (name, params)
+    run = st.session_state.get("backtest")
+    # 换了策略但没点「开始回测」时不显示：记下的那组参数是给上一个策略的，套到新策略上
+    # 要么报未知参数，要么算出个没意义的结果
+    if run is not None and run[0] == name:
+        params = run[1]
         logger.info(f"market: {ak_params}")
         logger.info(f"backtrader: {bt_params}")
         strategy = StrategyBase(name=name, params=params)
-        par_df = run_backtrader(to_backtrader_df(stock_df), strategy, bt_params)
+        stock_bt_df = to_backtrader_df(stock_df)
+        try:
+            par_df = run_backtrader(stock_bt_df, strategy, bt_params)
+        except ValueError as e:
+            # 回测区间和行情没有重叠时 backtrader 会抛一个看不懂的 IndexError，这里已经
+            # 换成一句人话（见 utils.processing._build_cerebro），原样转给用户
+            st.warning(str(e))
+            return
+
         par_df_display = par_df.rename(columns=display_name)
         metric_cols = par_df_display.columns[-N_METRICS:]
         st.dataframe(
@@ -84,8 +101,23 @@ def main():
                 subset=metric_cols
             )
         )
-        line = draw_result_line(par_df)
-        st_pyecharts(line, height="500px")
+
+        # 净值曲线画哪一组参数。默认选表格里年化收益率最高的那组 —— 二十来行里挑一行
+        # 不该让人自己找。默认值只在首次渲染时生效，之后跟着用户的选择走
+        param_cols = list(par_df.columns[:-N_METRICS])
+        labels = [combo_label(row, param_cols) for _, row in par_df.iterrows()]
+        picked = st.selectbox(
+            "净值曲线参数组",
+            range(len(labels)),
+            index=int(par_df["return"].idxmax()),
+            format_func=lambda i: labels[i],
+        )
+        # 单组参数再跑一遍拿逐 bar 净值（见 run_equity_curve）；标签是中文的，参数值要
+        # 转回 int 喂给 backtrader
+        one = StrategyBase(name=name, params={col: int(par_df.loc[picked, col]) for col in param_cols})
+        curve = run_equity_curve(stock_bt_df, one, bt_params)
+        st.subheader(f"净值曲线 · {labels[picked]}")
+        st_pyecharts(draw_equity_curve(curve), height="420px")
 
 
 strategy_dict = load_strategy("./config/strategy.yaml")

@@ -1,4 +1,5 @@
-"""页面侧的三处行为：回测指标列要能格式化、取数不重试且空表不进缓存、重试按钮真重新拉
+"""页面侧的行为：回测指标列要能格式化、取数不重试且空表不进缓存、重试按钮真重新拉、
+「策略回测」那一块出表格和净值曲线
 
 不联网：用合成行情跑真实的 backtrader，断言的是"页面拿到的 par_df 能直接
 style.format"。这类问题的表现是页面整块表格渲染不出来，只有跑一遍才知道。
@@ -6,23 +7,31 @@ style.format"。这类问题的表现是页面整块表格渲染不出来，只�
 取数那部分桩在 utils.processing.fetch_market_data 上（不是更下层的 baostock）：
 要断言的是"网页用几次尝试去调它"，桩在下面就看不出这个参数了。
 
-重试按钮那部分跑真的 AppTest（内存里的 Streamlit 脚本运行器）：它要验的正是
-"点了之后当轮就重新发请求"，而这件事完全取决于 on_click 回调跑在脚本体之前 ——
-换成人肉读代码是看不出来的。
+重试按钮和净值曲线那两部分跑真的 AppTest（内存里的 Streamlit 脚本运行器）：前者要验的
+正是"点了之后当轮就重新发请求"，取决于 on_click 回调跑在脚本体之前；后者要验的是那个
+下拉框 rerun 之后表格还在不在 —— 两件事换成人肉读代码都看不出来。
 """
 
 import datetime
 import math
 import os
+import sys
 import unittest
 
 import pandas as pd
 from streamlit.testing.v1 import AppTest
 
+from frames.sidebar import DEFAULT_CASH, DEFAULT_YEARS, years_ago
 from utils import processing
 from utils.data import FETCH_ATTEMPTS, MarketData, to_backtrader_df
-from utils.labels import N_METRICS
-from utils.processing import LOT_SIZE, _cached_market_data, full_position_cash, run_backtrader
+from utils.labels import N_METRICS, combo_label
+from utils.processing import (
+    LOT_SIZE,
+    _cached_market_data,
+    full_position_cash,
+    run_backtrader,
+    run_equity_curve,
+)
 from utils.schemas import AkshareParams, BacktraderParams, StrategyBase
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -94,14 +103,20 @@ def no_trade_df(periods: int = 120) -> pd.DataFrame:
     )
 
 
-def make_params() -> BacktraderParams:
-    return BacktraderParams(
+def make_params(**overrides) -> BacktraderParams:
+    """默认一套回测参数，用例只覆盖自己关心的那几个
+
+    full_position 默认 False，也就是侧边栏「详细模式」**开着**那一档（那档才用得上
+    本金和股数）；关着那一档由 FullPositionTest 显式传 True。
+    """
+    base = dict(
         start_date=datetime.date(2024, 1, 1),
         end_date=datetime.date(2024, 12, 31),
         start_cash=100000,
         commission_fee=0.0003,
         stake=100,
     )
+    return BacktraderParams(**{**base, **overrides})
 
 
 class MetricColumnTest(unittest.TestCase):
@@ -138,6 +153,24 @@ class MetricColumnTest(unittest.TestCase):
 
         # 不抛异常即通过；抛的就是 NoneType.__format__
         display.style.format(f"{{:.{METRIC_PRECISION}f}}", subset=cols).highlight_max(subset=cols)
+
+
+class ComboLabelTest(unittest.TestCase):
+    """下拉框里的参数标签"""
+
+    def test_integer_params_do_not_grow_a_decimal_point(self):
+        """`均线周期=15`，不是 `均线周期=15.0`
+
+        par_df 是 iterrows() 一行行读的，一行里同时装着参数（int）和指标（float），
+        整行会被抬成 float —— 表格里显示 15 的那个参数，直接格式化就成了 15.0。
+        """
+        par_df = run_backtrader(
+            no_trade_df(), StrategyBase(name="Ma", params={"maperiod": range(10, 13)}), make_params()
+        )
+        param_cols = list(par_df.columns[:-N_METRICS])
+
+        self.assertNotIn(".0", combo_label(par_df.iloc[1], param_cols))
+        self.assertEqual(combo_label(par_df.iloc[1], param_cols), "均线周期=11")
 
 
 def trending_df(periods: int = 200) -> pd.DataFrame:
@@ -338,19 +371,9 @@ class FullPositionTest(unittest.TestCase):
         self.df = trending_df()
         self.strategy = StrategyBase(name="Ma", params={"maperiod": [15]})
 
-    def bt(self, **overrides) -> BacktraderParams:
-        base = dict(
-            start_date=datetime.date(2024, 1, 1),
-            end_date=datetime.date(2024, 12, 31),
-            start_cash=100000,
-            commission_fee=0.0003,
-            stake=100,
-        )
-        return BacktraderParams(**{**base, **overrides})
-
     def test_full_position_deploys_far_more_capital(self):
-        fixed = run_backtrader(self.df, self.strategy, self.bt(full_position=False))
-        full = run_backtrader(self.df, self.strategy, self.bt(full_position=True))
+        fixed = run_backtrader(self.df, self.strategy, make_params(full_position=False))
+        full = run_backtrader(self.df, self.strategy, make_params(full_position=True))
 
         self.assertNotEqual(
             fixed["return"].iloc[0],
@@ -379,7 +402,7 @@ class FullPositionTest(unittest.TestCase):
         实测（2026-09-24，200 根正弦行情、maperiod=15，一手要 1300）：本金 100 兜到
         1326.53 之后成交 5 笔 —— 和本金 100 万成交的笔数一模一样；不兜底时这里全是 0。
         """
-        broke = run_backtrader(self.df, self.strategy, self.bt(start_cash=100, full_position=True))
+        broke = run_backtrader(self.df, self.strategy, make_params(start_cash=100, full_position=True))
 
         self.assertNotEqual(broke["return"].iloc[0], 0.0, "本金买不起一手就一笔都不成交了")
         self.assertNotEqual(broke["dd"].iloc[0], 0.0, "没成交就没有回撤 —— 这条也在报「一笔都没成交」")
@@ -390,7 +413,7 @@ class FullPositionTest(unittest.TestCase):
         那一档本金和股数都是用户自己填的，"不够一手"是他填出来的结果，不该被悄悄改掉
         —— 改了的话页面上那个数就成了摆设。侧边栏「初始资金」的 help 里也写了这件事。
         """
-        fixed = run_backtrader(self.df, self.strategy, self.bt(start_cash=100, full_position=False))
+        fixed = run_backtrader(self.df, self.strategy, make_params(start_cash=100, full_position=False))
 
         self.assertEqual(
             set(fixed.iloc[0][-3:]),
@@ -413,3 +436,227 @@ class FullPositionTest(unittest.TestCase):
         )
         # 空表不能抛：run_backtrader 里是先算本金再跑 cerebro，取数失败的空表也走这条路
         self.assertEqual(full_position_cash(self.df.iloc[:0]), 0.0)
+
+
+class EquityCurveTest(unittest.TestCase):
+    """净值曲线：横轴是回测时间，纵轴是累计收益率
+
+    曲线是**另外跑一遍**单组参数得到的（run_backtrader 走参数网格，逐 bar 净值在
+    cerebro.run() 返回时就没了），所以最要紧的是两条：曲线覆盖的 bar 和回测区间一致，
+    以及它和表格用的是**同一个本金** —— 兜底那段逻辑只有一份（_build_cerebro），
+    这里就是盯着它别在第二条路上漏掉。
+    """
+
+    def setUp(self):
+        self.ma = StrategyBase(name="Ma", params={"maperiod": 15})
+
+    def test_curve_covers_the_backtest_window(self):
+        """一根 bar 都不能少：x 轴是从回测区间的第一根到最后一根"""
+        df = trending_df()
+        params = make_params(full_position=True)
+
+        curve = run_equity_curve(df, self.ma, params)
+
+        window = df.loc[params.start_date : params.end_date]
+        self.assertNotEqual(len(window), 0, "前置条件：这个窗口里得有 K 线")
+        self.assertEqual(curve.index.date.tolist(), window.index.date.tolist(), "曲线的日期和回测区间对不上")
+
+    def test_flat_market_is_a_flat_zero_line_at_the_escalated_cash(self):
+        """没有成交就是一条 0% 的平线，而且期初是**兜底后**的本金
+
+        走平行情里 Ma 一次都不动手（买入要求收盘价严格大于均线），所以净值恒等于期初
+        本金。本金填 100 时这一档会被兜到 full_position_cash（120 根走平 bar、每股 10
+        元 → 1020.41）—— 曲线要是自己 setcash(start_cash) 漏了兜底，画出来就是 100。
+        """
+        df = no_trade_df()
+
+        curve = run_equity_curve(df, self.ma, make_params(start_cash=100, full_position=True))
+
+        self.assertEqual(set(curve["cum_return"]), {0.0}, "一笔都没成交，收益率应该恒为 0")
+        self.assertEqual(set(curve["value"]), {full_position_cash(df)}, "曲线用的本金不是兜底后的那个")
+
+    def test_detailed_mode_keeps_the_capital_you_typed(self):
+        """详细模式那档不兜底：本金 100 + 固定 100 股 → 一笔都不成交，平在 100
+
+        和 run_backtrader 的 test_detailed_mode_keeps_the_capital_you_typed 是同一条
+        口径 —— 曲线和表格必须说的是同一件事。
+        """
+        curve = run_equity_curve(no_trade_df(), self.ma, make_params(start_cash=100, full_position=False))
+
+        self.assertEqual(set(curve["value"]), {100.0})
+        self.assertEqual(set(curve["cum_return"]), {0.0})
+
+    def test_curve_moves_when_the_strategy_trades(self):
+        """有成交就得跟着动，第一个点必须是期初
+
+        实测（2026-09-24，200 根正弦行情、maperiod=15、本金 10 万全仓）：末点 -17.47%。
+        表格里同一组参数的年化收益率是 -21.49% —— 口径不同（年化 vs 累计），别拿来比数值。
+        """
+        curve = run_equity_curve(trending_df(), self.ma, make_params(start_cash=100000, full_position=True))
+
+        self.assertEqual(curve["cum_return"].iloc[0], 0.0, "第一个点就是期初，那根 bar 还没成交")
+        self.assertNotEqual(set(curve["cum_return"]), {0.0}, "有成交却画出一条平线，净值没记上")
+        self.assertLess(curve["cum_return"].min(), 0, "这段行情回测下来是亏的，曲线得跟着往下走")
+
+
+class BacktestWindowTest(unittest.TestCase):
+    """回测区间和行情没有重叠时，要给一句人话
+
+    裸跑 backtrader 是 `IndexError: array assignment index out of range`（它往空数组里
+    写日期），报错信息完全指不到"日期填错了"。侧边栏的回测区间是自由填的，把开始日期
+    填到最后一根 bar 之后就能碰到，页面上原来是直接弹 traceback。
+    """
+
+    def setUp(self):
+        self.df = no_trade_df()  # 行情是 2024-01-01 ~ 2024-06-14
+        self.future = dict(start_date=datetime.date(2030, 1, 1), end_date=datetime.date(2030, 12, 31))
+
+    def test_run_backtrader_says_what_is_wrong(self):
+        with self.assertRaises(ValueError) as ctx:
+            run_backtrader(self.df, StrategyBase(name="Ma", params={"maperiod": [15]}), make_params(**self.future))
+
+        self.assertIn("没有 K 线", str(ctx.exception))
+
+    def test_equity_curve_says_what_is_wrong(self):
+        """两条路都从 _build_cerebro 起步，护栏也只有一份"""
+        with self.assertRaises(ValueError) as ctx:
+            run_equity_curve(self.df, StrategyBase(name="Ma", params={"maperiod": 15}), make_params(**self.future))
+
+        self.assertIn("没有 K 线", str(ctx.exception))
+
+
+def fake_market(ak_params: AkshareParams) -> MarketData:
+    """替掉页面取数的桩（column 名和行数对得上就行，不联网）
+
+    日期跟着**今天**走，不写死：侧边栏的回测区间默认是「三年前 ~ 今天」，写死 2024
+    的话，等哪天 three-years-ago 越过 2024，「页面按那个区间跑出来的参数网格」和下面
+    自己算来比对的这一份就对不上了 —— 一条会自己烂掉的断言。
+
+    行情本身是正弦（60 根一个周期）叠一层 5 日抖动：纯正弦里最优参数永远是第一行，
+    「默认选中最好的那组」就退化成了「默认是不是 0」。实测（2026-09-24，Ma 的
+    range(10,31)）：最优落在第 19 行，均线周期 28。
+    """
+    close = [10 + 3 * math.sin(2 * math.pi * i / 60) + 1.0 * math.sin(2 * math.pi * i / 5) for i in range(200)]
+    days = pd.bdate_range(end=pd.Timestamp.today().normalize(), periods=len(close))
+    return MarketData(
+        pd.DataFrame(
+            {
+                "日期": [d.date() for d in days],
+                "开盘": close,
+                "收盘": close,
+                "最高": [c + 0.1 for c in close],
+                "最低": [c - 0.1 for c in close],
+                "成交量": [10000.0] * len(close),
+            }
+        ),
+        "合成行情",
+    )
+
+
+# 整页跑一遍：真的 backtrader_app.main()，只有取数和调度器换成假的（取数要联网、
+# 调度器起线程，都跟这块无关）。桩在 tests.processing_test 里而不是这个字符串里，
+# 是为了让中文只出现在 UTF-8 的测试文件里（见上面 _RETRY_SCRIPT 那段说明）。
+_PAGE_SCRIPT = """
+import os, sys
+os.chdir({root!r})
+sys.path.insert(0, {root!r})
+import backtrader_app
+import tests.processing_test as t
+
+backtrader_app.start_scheduler = lambda: None
+backtrader_app.gen_market_data = t.fake_market
+backtrader_app.main()
+""".format(root=_ROOT)
+
+
+class ResultsBlockTest(unittest.TestCase):
+    """「策略回测」那一块：参数表格 + 净值曲线
+
+    这里盯的是那个**下拉框**。它在「开始回测」之后才出现，而 Streamlit 的表单在提交
+    过之后 submitted 又会变回 False —— 不把那组参数记进 session_state 的话，换一组
+    参数看曲线就等于把整个结果清空（点一下下拉，表格和曲线一起没了，看着像页面崩了）。
+    AppTest 里这个 rerun 是真跑的，所以这条测得出。
+    """
+
+    def setUp(self):
+        self._cwd = os.getcwd()
+        self.at = AppTest.from_string(_PAGE_SCRIPT)
+        self.at.run()
+        self.assertEqual(list(self.at.exception), [], "整页脚本自己抛异常了")
+        self.submit()
+
+    def tearDown(self):
+        # 脚本里有 os.chdir，不还原会把后面所有用例的 cwd 一起带走
+        os.chdir(self._cwd)
+        # 脚本还把页面模块里的两个名字换成了假的 —— 同一个进程，换完一直在。别的用例
+        # 不跑 main()，但假桩留着迟早会咬人
+        page = sys.modules.get("backtrader_app")
+        if page is not None:
+            from monitor.scheduler import start_scheduler
+            from utils.processing import gen_market_data
+
+            page.start_scheduler = start_scheduler
+            page.gen_market_data = gen_market_data
+
+    def submit(self) -> None:
+        """点「开始回测」"""
+        filled = [b for b in self.at.button if b.label == "开始回测"]
+        self.assertEqual(len(filled), 1, "没找到「开始回测」按钮")
+        filled[0].click().run()
+        self.assertEqual(list(self.at.exception), [], "点了「开始回测」之后抛异常了")
+
+    def box(self, label: str):
+        """按标签找下拉框 —— 侧边栏也有几个下拉，按下标取会错位"""
+        for widget in self.at.selectbox:
+            if widget.label == label:
+                return widget
+        return None
+
+    def expected_params(self) -> BacktraderParams:
+        """页面那一轮的参数：侧边栏「详细模式」默认关着（免佣 + 全仓 + 本金给足），
+        回测区间默认是「三年前 ~ 今天」"""
+        return make_params(
+            start_date=years_ago(DEFAULT_YEARS),
+            end_date=datetime.date.today(),
+            start_cash=DEFAULT_CASH,
+            commission_fee=0.0,
+            full_position=True,
+        )
+
+    def test_table_and_curve_come_out_together(self):
+        self.assertEqual(len(self.at.dataframe), 1, "参数表格没出来")
+        self.assertIsNotNone(self.box("净值曲线参数组"), "没找到「净值曲线参数组」下拉")
+        self.assertEqual([h.value for h in self.at.subheader][-1][:4], "净值曲线", "净值曲线那一节没出来")
+
+    def test_default_combo_is_the_best_one(self):
+        """默认选中表格里年化收益率最高的那组
+
+        自己按同一套参数再跑一遍算出最高的是哪一行来比对（页面和这里都走
+        run_backtrader，网格和 config/strategy.yaml 里 Ma 的区间一致：本次会话里是
+        min 10 / max 31 / step 1）。写死 0 是没用的 —— 这条行情里最优落在第 19 行。
+
+        顺带钉住下拉里的说法：选项文字要跟表格的中文列名同一套（走 combo_label）。
+        """
+        par_df = run_backtrader(
+            to_backtrader_df(fake_market(None).df),
+            StrategyBase(name="Ma", params={"maperiod": range(10, 31)}),
+            self.expected_params(),
+        )
+        best = int(par_df["return"].idxmax())
+        param_cols = list(par_df.columns[:-N_METRICS])
+
+        self.assertNotEqual(best, 0, "前置条件：这条行情里最优不该是第一行")
+        self.assertEqual(self.box("净值曲线参数组").value, best, "默认没选中收益最高的那组")
+        self.assertEqual(
+            self.box("净值曲线参数组").options[best],
+            combo_label(par_df.loc[best], param_cols),
+            "下拉里的说法和表格里的列名对不上",
+        )
+
+    def test_picking_another_combo_keeps_the_table(self):
+        """换一组参数看曲线，表格必须还在"""
+        self.box("净值曲线参数组").set_value(1).run()
+
+        self.assertEqual(list(self.at.exception), [])
+        self.assertEqual(len(self.at.dataframe), 1, "换一组参数看曲线，表格被清掉了")
+        self.assertEqual(self.box("净值曲线参数组").value, 1)
