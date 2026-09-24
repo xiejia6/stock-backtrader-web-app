@@ -2,13 +2,22 @@ import unittest
 from datetime import datetime
 from typing import Type
 
-import akshare as ak
 import backtrader as bt
 import backtrader.analyzers as btanalyzers
 import pandas as pd
 
 from strategy.base import BaseStrategy
+from utils.data import fetch_market_data, to_backtrader_df
 from utils.load import load_strategy
+from utils.schemas import AkshareParams
+
+# 这一套是**联网**的集成测试：走项目自己的取数（utils/data.py），跑一遍真实行情
+# 加参数寻优，验证三条策略能不能跑通。断言的是"跑得动"，不是具体数值 ——
+# 数值会随行情变，钉死只会让它天天红。纯离线的那几份（data/processing/sidebar/
+# monitor）不依赖这里，见 tests/__init__.py 的模块注释。
+SYMBOL = "600070"
+START_DATE = "20230101"
+END_DATE = "20250101"
 
 
 class StrategyTest(unittest.TestCase):
@@ -17,11 +26,11 @@ class StrategyTest(unittest.TestCase):
     def setUp(self):
         """测试前准备工作，加载数据和设置回测环境"""
 
-        # 加载股票历史数据
-        stock_hfq_df = ak.stock_zh_a_hist(symbol="600070", adjust="hfq", start_date="20230101", end_date="20250101")
-        stock_hfq_df = stock_hfq_df[["日期", "开盘", "收盘", "最高", "最低", "成交量"]]
-        stock_hfq_df.columns = ["date", "open", "close", "high", "low", "volume"]
-        stock_hfq_df.index = pd.to_datetime(stock_hfq_df["date"])
+        # 加载股票历史数据（后复权）
+        market = fetch_market_data(
+            AkshareParams(symbol=SYMBOL, period="daily", start_date=START_DATE, end_date=END_DATE, adjust="hfq")
+        )
+        stock_hfq_df = to_backtrader_df(market.df)
         start_date = datetime(2024, 1, 1)
         end_date = datetime(2025, 1, 1)
         data = bt.feeds.PandasData(dataname=stock_hfq_df, fromdate=start_date, todate=end_date)

@@ -12,6 +12,12 @@ from .schemas import AkshareParams, BacktraderParams, StrategyBase
 
 logging.getLogger("streamlit.runtime.scriptrunner_utils").setLevel(logging.ERROR)
 
+# 一手 100 股：A 股的委托数量必须是它的整数倍。
+# 不跟 utils/data.py 的 SHARES_PER_LOT 合用同一个常量 —— 那个说的是"接口给的成交量
+# 单位是股、除以它换成手"，是取数侧的单位换算。baostock 哪天换了单位，那个常量该跟着变，
+# 但委托手数不该受影响。
+LOT_SIZE = 100
+
 
 def model_hash_func(x):
     return x.model_dump()
@@ -44,6 +50,19 @@ def _cached_market_data(ak_params: AkshareParams) -> MarketData:
     return fetch_market_data(ak_params, attempts=PAGE_ATTEMPTS)
 
 
+def clear_market_data(ak_params: AkshareParams) -> None:
+    """丢掉这个参数组合的取数缓存
+
+    给页面上的「重试」按钮用（挂在 st.button 的 on_click 上）。抽成一个函数而不是
+    让页面直接调 _cached_market_data.clear()：下划线开头的是内部实现，页面不该去摸，
+    测试也有个名字可以打桩。
+
+    Args:
+        ak_params (AkshareParams): 要清掉的那一组取数参数
+    """
+    _cached_market_data.clear(ak_params)
+
+
 def gen_market_data(ak_params: AkshareParams) -> MarketData:
     """生成行情数据（带缓存，仅供 Web UI 调用）
 
@@ -67,6 +86,49 @@ def gen_market_data(ak_params: AkshareParams) -> MarketData:
     return market
 
 
+class FullPositionSizer(bt.Sizer):
+    """按可用资金买入，卖出时清仓
+
+    侧边栏「详细模式」关掉时用的就是它（那时佣金按 0 计）。
+
+    为什么不是现成的 `bt.sizers.AllInSizerInt`：它是 `cash / close` 取整，
+    **没有余量、也不按整手**。市价单要到**下一根 bar 开盘**才成交，而 size 是按
+    当根 bar 的收盘价算的 —— 第二天开盘一跳高，按收盘价算出来的量就买不起了。
+    backtrader 在现金不够时会把这笔单子**静默作废**
+    （backtrader/brokers/bbroker.py：`opened = 0` 之后 `order.margin()`），
+    于是入场被整整拖掉一根 bar，回测结果跟着变。所以：
+
+    - headroom 默认 0.98，留 2% 的余量给跳空和佣金；
+    - 按整手（100 股）截断，A 股只能整手买。
+
+    不把"全仓"做进 strategy/*.py：那些类被 monitor/signals.py 共用，改了下单方式
+    会连带改掉定时任务的信号语义。
+
+    资金不够一手时返回 0。这种单子会**凭空消失**：Strategy.buy/sell 是
+    `if size: return self.broker.buy(...)` 否则 `return None`
+    （backtrader/strategy.py:932-941），0 股连 Order 对象都不会建，自然没有
+    Submitted/Accepted，也不会走 notify_order。好在 MaStrategy 是
+    `self.order = self.buy()`，拿到 None 就等于"这单没下成"，而 None 是假值，
+    next() 顶部那个 `if self.order: return` 挡不住它 —— 每根 bar 都会重试，
+    价格跌到买得起一手就成交。实测过：本金 1000、价格从 12 掉到 4，
+    便宜段买进了 200 股，没有卡死。
+
+    副作用是资金不够一手时回测**一笔都不成交**，指标全 0（metric_of 会把
+    None 收成 0），不报错。这是对的 —— 本来就买不起。
+    """
+
+    params = (("headroom", 0.98),)
+
+    def _getsizing(self, comminfo, cash, data, isbuy):
+        if not isbuy:
+            # 卖出：手上多少全卖掉（backtrader 用正数表示卖出量），和 PercentSizer 一致
+            return self.broker.getposition(data).size
+        price = data.close[0]
+        if price <= 0:
+            return 0
+        return int(cash * self.p.headroom / price / LOT_SIZE) * LOT_SIZE
+
+
 @st.cache_data(hash_funcs={StrategyBase: model_hash_func, BacktraderParams: model_hash_func})
 def run_backtrader(stock_df: pd.DataFrame, strategy: StrategyBase, bt_params: BacktraderParams) -> pd.DataFrame:
     """运行回测
@@ -75,7 +137,8 @@ def run_backtrader(stock_df: pd.DataFrame, strategy: StrategyBase, bt_params: Ba
         stock_df (pd.DataFrame): 已由 utils.data.to_backtrader_df 规范化的股票数据
             （英文列名 + DatetimeIndex）
         strategy (StrategyBase): 策略名称和参数
-        bt_params (BacktraderParams): 回测参数
+        bt_params (BacktraderParams): 回测参数。full_position 为真时按可用资金全仓
+            买入、stake 被忽略（侧边栏那个开关关掉时的样子，见 FullPositionSizer）
 
     Returns:
         pd.DataFrame: 回测结果
@@ -90,7 +153,12 @@ def run_backtrader(stock_df: pd.DataFrame, strategy: StrategyBase, bt_params: Ba
     cerebro.adddata(data)
     cerebro.broker.setcash(bt_params.start_cash)
     cerebro.broker.setcommission(commission=bt_params.commission_fee)
-    cerebro.addsizer(bt.sizers.FixedSize, stake=bt_params.stake)
+    # 两种下单方式二选一。佣金不在这里分支：全仓那档由侧边栏直接把 commission_fee
+    # 填成 0 传进来，这里照传即可
+    if bt_params.full_position:
+        cerebro.addsizer(FullPositionSizer)
+    else:
+        cerebro.addsizer(bt.sizers.FixedSize, stake=bt_params.stake)
 
     # 添加分析器
     cerebro.addanalyzer(btanalyzers.SharpeRatio, _name="sharpe", riskfreerate=0.0)

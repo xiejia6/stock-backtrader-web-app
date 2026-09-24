@@ -73,7 +73,11 @@ class JobConfig(BaseModel):
     lookback_days: int = 500
 
     def to_akshare(self, start_date: str, end_date: str) -> AkshareParams:
-        """拼出这一次执行要用的 akshare 参数"""
+        """拼出这一次执行要用的取数参数
+
+        方法名和 AkshareParams 一样是遗留的（取数早就不走 akshare 了，见 utils/schemas.py
+        那段说明），改名的代价是牵动调用方和测试，为一个内部名字不划算。
+        """
         return AkshareParams(
             symbol=self.symbol,
             period=self.period,

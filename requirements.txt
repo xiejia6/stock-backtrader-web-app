@@ -1,14 +1,12 @@
-akshare==1.16.81
 APScheduler==3.11.3
 backtrader==1.9.78.123
+# 取数用的数据源（utils/data.py）。纯 Python、只依赖 pandas，不带编译器也能装。
+baostock==0.9.4
 loguru==0.7.3
 matplotlib==3.11.2
 pandas==2.3.3
 pydantic==2.13.4
 pyecharts==2.0.8
 PyYAML==6.0.3
-# 取数就是自己打的 requests.get（utils/data.py），不是从 akshare 里顺带捎来的：
-# 靠它区分"网络坏了"（连不上/被掐断）和"这个代码没数据"（接口正常返回、klines 为空）。
-requests==2.32.5
 streamlit==1.44.1
 streamlit_echarts==0.4.0

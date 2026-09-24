@@ -8,8 +8,12 @@ class AkshareParams(BaseModel):
     """AkshareParams 模型
 
     字段名沿用 akshare 的 stock_zh_a_hist 形参名（period / adjust / timeout…）。
-    取数已经改成直连东财接口了（见 utils/data.py），名字没跟着改：任务配置、回测记录
-    和测试里存的都是这几个键，为一个内部实现改名不划算。
+    取数早年确实走 akshare，后来改成直连东财 kline，现在换成 baostock
+    （见 utils/data.py），名字一路没跟着改：任务配置、回测记录和测试里存的都是
+    这几个键，为一个内部实现改名不划算。
+
+    三种 period：daily / weekly / monthly；三种 adjust：qfq 前复权 / hfq 后复权 /
+    "" 不复权。
     """
 
     symbol: str
@@ -17,20 +21,30 @@ class AkshareParams(BaseModel):
     start_date: str
     end_date: str
     adjust: str
-    # 单次请求超时（秒），直接传给 requests.get。传 None 的话 requests 会
-    # **一直等下去**，一个卡住的连接就能把调用线程永久钉住
+    # 超时（秒），用来给 baostock 那条进程级 socket 设上超时。传 None 就是**不设**，
+    # 而 baostock 自己建 socket 时不带超时 —— 它收包是 `while True: recv(8192)`，
+    # 对端断开时 recv 返回空字节也不会退出，会把调用线程永久钉住
     # （在页面里是浏览器会话，在定时任务里是 APScheduler 的工作线程）。
     timeout: float = 10.0
 
 
 class BacktraderParams(BaseModel):
-    """BacktraderParams 模型"""
+    """BacktraderParams 模型
+
+    full_position 对应侧边栏的「详细模式」开关（关闭时是它）：为 True 时按可用资金
+    全仓买入，commission_fee 与 stake 都被忽略（侧边栏压根不渲染那两个框、直接填 0）。
+
+    这个字段必须进模型，不能只当成一个页面状态：run_backtrader 是 @st.cache_data
+    包起来的，它的缓存键来自 model_hash_func，读不到的字段就等于没参与计算 ——
+    切了开关却端出上一种模式的结果。
+    """
 
     start_date: datetime.date
     end_date: datetime.date
     start_cash: float
     commission_fee: float
     stake: int
+    full_position: bool = False
 
 
 class StrategyBase(BaseModel):

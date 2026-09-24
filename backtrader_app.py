@@ -8,10 +8,25 @@ from utils.data import to_backtrader_df
 from utils.labels import METRIC_PRECISION, N_METRICS, display_name, strategy_name
 from utils.load import load_strategy
 from utils.logs import logger
-from utils.processing import gen_market_data, run_backtrader
-from utils.schemas import StrategyBase
+from utils.processing import clear_market_data, gen_market_data, run_backtrader
+from utils.schemas import AkshareParams, StrategyBase
 
 st.set_page_config(page_title="股票回测", page_icon=":chart_with_upwards_trend:", layout="wide")
+
+
+def retry_button(ak_params: AkshareParams, key: str) -> None:
+    """取数失败时给的「重试」按钮
+
+    必须是 on_click 回调，不能写成 `if st.button("重试"): clear_market_data(...)`：
+    内联那版里清缓存发生在本次 rerun 的**脚本体之后**，也就是这一轮该失败还是失败，
+    点下去页面纹丝不动，看着像按钮坏了。回调在脚本体之前跑，同一轮就会重新发请求。
+
+    清缓存本身其实不是必需的 —— 抛异常的函数根本没被 st.cache_data 记账
+    （streamlit/runtime/caching/cache_utils.py 里 `computed_value = func(...)`
+    外面没有 try，write_result 到不了），空表也已经在 gen_market_data 里清过。
+    留着它是防止那条路上以后真缓存进一个坏值，把人永久困在错误页上。
+    """
+    st.button("重试", key=key, on_click=clear_market_data, args=(ak_params,))
 
 
 def main():
@@ -33,14 +48,19 @@ def main():
         # 这里不重试：重试是定时任务那条路的事（utils/data.py 的 FETCH_ATTEMPTS），
         # 页面上让人盯着转圈等上几分钟，不如让他自己再点一次。
         logger.exception(f"取数失败: {e}")
-        st.error(f"取行情失败：{type(e).__name__}: {e}。等几秒再点一次；仍失败可以换代码或改时间段。")
+        st.error(f"取行情失败：{type(e).__name__}: {e}。点下面的「重试」重新拉一次，仍失败就换个代码或改时间段。")
+        retry_button(ak_params, key="retry_fetch_error")
         return
 
     stock_df = market.df
     if stock_df.empty:
         # 空表不会被缓存（见 utils.processing.gen_market_data），所以再点一下是真的重新问接口，
         # 不会一直端出上一次那份空表
-        st.error(f"没取到 {ak_params.symbol} 的行情数据：确认代码是否正确、所选区间内是否有交易日。")
+        st.error(
+            f"没取到 {ak_params.symbol} 的行情数据：确认代码是否正确、所选区间内是否有交易日。"
+            "（ETF 的历史只到 2026-01-05，区间更早的话会被夹到那天。）"
+        )
+        retry_button(ak_params, key="retry_fetch_empty")
         return
 
     # 标的名和 K 线来自同一个响应，捎带上它不额外发请求（见 utils.data.MarketData）。

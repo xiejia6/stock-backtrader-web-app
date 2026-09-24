@@ -12,11 +12,15 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import requests
 
 from monitor import notify, runner, signals, store
 from monitor.schemas import JobConfig, RunRecord, SmtpConfig
-from utils.data import FETCH_ATTEMPTS
+from utils.data import FETCH_ATTEMPTS, BaostockError
+
+# 取数失败的替身。真跑起来网络出问题时抛的就是这个（baostock 的失败不抛异常、
+# 只给一个非 0 的 error_code，utils.data 把它转成 BaostockError），异常类名会
+# 原样写进预警邮件的主题和正文，下面的断言断的正是这一点。
+FETCH_FAILURE = BaostockError("10002007 网络接收错误。")
 
 
 def make_stock_df(closes: list) -> pd.DataFrame:
@@ -398,17 +402,17 @@ class FailureAlertTest(unittest.TestCase):
 
     def test_retryable_failure_alerts_default_recipients(self):
         """连接类失败要发预警，且发给默认收件人而不是任务自己的收件人"""
-        record = self.fail_with(requests.exceptions.ConnectionError("Remote end closed connection"))
+        record = self.fail_with(FETCH_FAILURE)
 
         self.assertEqual(record.status, "error")
         self.assertEqual(len(self.sent), 1)
         self.assertEqual(self.sent[0]["To"], "default@test.com")
-        self.assertIn("ConnectionError", self.sent[0]["Subject"])
+        self.assertIn("BaostockError", self.sent[0]["Subject"])
         self.assertIn("已发预警", record.message)
 
     def test_retryable_failure_says_it_retried(self):
         """邮件要写明重试过几次、退避多久 —— 否则会以为程序压根没重试"""
-        self.fail_with(requests.exceptions.ConnectionError("x"))
+        self.fail_with(FETCH_FAILURE)
 
         body = self.body_of()
         self.assertIn(f"已尝试 {FETCH_ATTEMPTS} 次", body)
@@ -425,26 +429,26 @@ class FailureAlertTest(unittest.TestCase):
 
     def test_same_error_alerts_once(self):
         """接口整段时间不通时每个 tick 都失败，同一种异常只发第一封"""
-        self.fail_with(requests.exceptions.ConnectionError("x"))
-        second = self.fail_with(requests.exceptions.ConnectionError("x"))
+        self.fail_with(FETCH_FAILURE)
+        second = self.fail_with(FETCH_FAILURE)
 
         self.assertEqual(len(self.sent), 1)
         self.assertIn("未重复发预警", second.message)
         # 异常本身仍要如实记进执行记录，只是不再发信
-        self.assertIn("ConnectionError", second.message)
+        self.assertIn("BaostockError", second.message)
 
     def test_different_error_alerts_again(self):
         """错误类型变了要重新提醒 —— 这是另一个问题，不是一个问题的重复"""
-        self.fail_with(requests.exceptions.ConnectionError("x"))
+        self.fail_with(FETCH_FAILURE)
         self.fail_with(KeyError("日期"))
 
         self.assertEqual(len(self.sent), 2)
 
     def test_recovery_resets_the_dedupe(self):
         """中间成功过一次，之后再失败就要重新发"""
-        self.fail_with(requests.exceptions.ConnectionError("x"))
+        self.fail_with(FETCH_FAILURE)
         self.assertEqual(self.succeed().status, "ok")
-        self.fail_with(requests.exceptions.ConnectionError("x"))
+        self.fail_with(FETCH_FAILURE)
 
         self.assertEqual(len(self.sent), 2)
 
@@ -452,7 +456,7 @@ class FailureAlertTest(unittest.TestCase):
         """没配默认收件人就发不出去，但只能记账，不能把异常抛给调度器"""
         store.save_smtp(SmtpConfig(host="smtp.test", username="u@test.com"))
 
-        record = self.fail_with(requests.exceptions.ConnectionError("x"))
+        record = self.fail_with(FETCH_FAILURE)
 
         self.assertEqual(self.sent, [])
         self.assertIn("未发预警", record.message)
@@ -461,7 +465,7 @@ class FailureAlertTest(unittest.TestCase):
         """预警自己也发不出去时只能记账 —— 异常冲出去会中断整个调度"""
         self.fail_send = True
 
-        record = self.fail_with(requests.exceptions.ConnectionError("x"))
+        record = self.fail_with(FETCH_FAILURE)
 
         self.assertEqual(record.status, "error")
         self.assertIn("预警未发出", record.message)

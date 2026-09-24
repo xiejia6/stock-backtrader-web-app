@@ -100,9 +100,13 @@ def _build_cerebro(stock_df: pd.DataFrame, strategy: str, params: Dict) -> bt.Ce
     若干倍，保证任何价位的标的都不会拒单。
 
     用 FixedSize 而不是 PercentSizer：两个策略的下单都是 self.buy() / self.sell()
-    不带 size，会走 sizer。PercentSizer 对卖单也会按可用现金反推股数，而卖出时
-    现金已经变成持仓，算出来的量是错的；FixedSize 对买卖都用同一个固定股数，
-    跟策略的用法一致。
+    不带 size，会走 sizer。PercentSizer 在空仓时按可用现金的比例算股数
+    （percents 默认 20%，AllInSizer 才是 100%），有持仓时一律返回 position.size
+    （backtrader/sizers/percents_sizer.py:_getsizing）。两点都不合用：比例算出来的
+    股数跟本金绑在一起，而这里的本金是为了"永不拒单"人为放大的，跟想买多少无关；
+    它返回的还是浮点数（0.3 股，A 股没法成交），PercentSizerInt 那种取整版又会把
+    不足一手算成 0，单子静默消失。FixedSize 给的是与价格无关的固定股数，
+    信号只由策略和行情决定。
     """
     max_close = float(stock_df["close"].max())
     cash = max(SIGNAL_MIN_CASH, max_close * SIGNAL_STAKE * SIGNAL_CASH_HEADROOM)
