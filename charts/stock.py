@@ -6,6 +6,8 @@ from pyecharts.charts import Bar, Grid, Kline, Line
 
 from utils.labels import display_name
 
+from .markers import trade_markers
+
 # 策略自算序列（周布林带）的颜色：和 MA5/10/20/30 的默认色系错开
 BAND_COLORS = ("#ff7f0e", "#9467bd")
 
@@ -50,27 +52,14 @@ def _align(keys: Sequence[str], values: Dict[str, float]) -> list:
     return [values.get(key) for key in keys]
 
 
-def _mark_points(trades: Optional[pd.DataFrame]) -> list:
-    """买卖点 -> K 线上的 markPoint 数据
+def _price_of(trades: Optional[pd.DataFrame]) -> dict:
+    """委托日期 -> 成交价。K 线的纵轴是**价格**，所以三角的 y 就是这个值
 
-    用 markPoint 而不是再加两条 Scatter：markPoint 挂在"日K"这条 series 上，**不占
-    series 位置**，成交量的 visualMap 就只需要跟着叠加线数一遍。
-
-    coord 用 [ISO 日期, 价格]：日期的字符串形式正是前端类目轴上的值（见 _date_key）。
+    符号本身（颜色/朝向/大小）在 charts/markers.py，和净值曲线共用一套。
     """
     if trades is None or trades.empty:
-        return []
-    return [
-        {
-            "coord": [row.date, row.price],
-            "symbol": "triangle",
-            # 买是朝上的三角、卖是倒三角，颜色沿用 K 线的红涨绿跌
-            "symbolRotate": 0 if row.action == "BUY" else 180,
-            "symbolSize": 12,
-            "itemStyle": {"color": "#ec0000" if row.action == "BUY" else "#00da3c"},
-        }
-        for row in trades.itertuples(index=False)
-    ]
+        return {}
+    return {row.date: row.price for row in trades.itertuples(index=False)}
 
 
 def draw_pro_kline(
@@ -162,7 +151,7 @@ def draw_pro_kline(
             y_axis=y_data,
             itemstyle_opts=opts.ItemStyleOpts(color="#ec0000", color0="#00da3c"),
             markpoint_opts=opts.MarkPointOpts(
-                data=_mark_points(trades),
+                data=trade_markers(trades, _price_of(trades).get),
                 # 默认标签会糊在图上；买卖点靠三角的方向和颜色区分就够了
                 label_opts=opts.LabelOpts(is_show=False),
             ),

@@ -13,6 +13,7 @@ style.format"。这类问题的表现是页面整块表格渲染不出来，只�
 """
 
 import datetime
+import json
 import math
 import os
 import sys
@@ -24,7 +25,7 @@ from streamlit.testing.v1 import AppTest
 from frames.sidebar import DEFAULT_CASH, DEFAULT_YEARS, years_ago
 from utils import processing
 from utils.data import FETCH_ATTEMPTS, MarketData, to_backtrader_df
-from utils.labels import N_METRICS, combo_label
+from utils.labels import N_METRICS, combo_label, display_name
 from utils.processing import (
     LOT_SIZE,
     _cached_market_data,
@@ -632,20 +633,47 @@ class ResultsBlockTest(unittest.TestCase):
         self.assertIsNotNone(self.box("净值曲线参数组"), "没找到「净值曲线参数组」下拉")
         self.assertEqual([h.value for h in self.at.subheader][-1][:4], "净值曲线", "净值曲线那一节没出来")
 
-    def test_default_combo_is_the_best_one(self):
-        """默认选中表格里年化收益率最高的那组
+    def page_run(self) -> pd.DataFrame:
+        """自己按页面那一轮的条件重跑一遍参数网格，用来比对
 
-        自己按同一套参数再跑一遍算出最高的是哪一行来比对（页面和这里都走
-        run_backtrader，网格和 config/strategy.yaml 里 Ma 的区间一致：本次会话里是
-        min 10 / max 31 / step 1）。写死 0 是没用的 —— 这条行情里最优落在第 19 行。
-
-        顺带钉住下拉里的说法：选项文字要跟表格的中文列名同一套（走 combo_label）。
+        网格和 config/strategy.yaml 里 Ma 的区间一致（min 10 / max 31 / step 1），
+        页面和这里都走 run_backtrader。
         """
-        par_df = run_backtrader(
+        return run_backtrader(
             to_backtrader_df(fake_market(None).df),
             StrategyBase(name="Ma", params={"maperiod": range(10, 31)}),
             self.expected_params(),
         )
+
+    def best_of(self, par_df: pd.DataFrame) -> StrategyBase:
+        """par_df 里年化收益最高的那组参数（页面默认选中的就是它）"""
+        param_cols = list(par_df.columns[:-N_METRICS])
+        return StrategyBase(
+            name="Ma",
+            params={col: int(par_df.loc[int(par_df["return"].idxmax()), col]) for col in param_cols},
+        )
+
+    def curve_chart(self) -> dict:
+        """净值曲线那张图真正收到的 options
+
+        st_pyecharts 是自定义组件，AppTest 里只有一个 UnknownElement，图表 JSON 在
+        组件的 proto.json_args 里（`{"options": 图表本体, "height": ..., ...}`，见
+        streamlit_echarts）。两张图按 series 名认：K 线有「日K」，曲线有
+        「累计收益率(%)」。
+        """
+        for node in self.at.get("component_instance"):
+            options = json.loads(node.proto.json_args)["options"]
+            if display_name("cum_return") in [s.get("name") for s in options["series"]]:
+                return options
+        raise AssertionError("页面上没找到净值曲线那张图")
+
+    def test_default_combo_is_the_best_one(self):
+        """默认选中表格里年化收益率最高的那组
+
+        写死 0 是没用的 —— 这条行情里最优落在第 19 行，得自己算一遍来比对。
+        顺带钉住下拉里的说法：选项文字要跟表格的中文列名同一套（走 combo_label）。
+        """
+        par_df = self.page_run()
         best = int(par_df["return"].idxmax())
         param_cols = list(par_df.columns[:-N_METRICS])
 
@@ -664,6 +692,21 @@ class ResultsBlockTest(unittest.TestCase):
         self.assertEqual(list(self.at.exception), [])
         self.assertEqual(len(self.at.dataframe), 1, "换一组参数看曲线，表格被清掉了")
         self.assertEqual(self.box("净值曲线参数组").value, 1)
+
+    def test_curve_carries_that_combo_trades(self):
+        """曲线上的三角就是那一组参数的买卖点，和 K 线图上是同一批
+
+        页面给的这行 wiring（draw_equity_curve(equity.curve, equity.trades)）掉了不会
+        报错，只是安静地少一批三角 —— 所以只从图上验：自己把同一组参数再跑一遍，
+        比对曲线那条 series 上的 markPoint 日期。
+        """
+        equity = run_equity_curve(
+            to_backtrader_df(fake_market(None).df), self.best_of(self.page_run()), self.expected_params()
+        )
+        marks = self.curve_chart()["series"][0]["markPoint"]["data"]
+
+        self.assertGreater(len(equity.trades), 0, "前置条件：这一轮得真有成交，否则测不出东西")
+        self.assertEqual([m["coord"][0] for m in marks], list(equity.trades["date"]), "曲线上的买卖点和委托对不上")
 
 
 class KlinePlacementTest(unittest.TestCase):

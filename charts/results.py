@@ -8,19 +8,27 @@
 两者数值不等，见 utils/labels.py）。
 """
 
+from typing import Optional
+
 import pandas as pd
 from pyecharts import options as opts
 from pyecharts.charts import Line
 
 from utils.labels import METRIC_PRECISION, display_name
 
+from .markers import trade_markers
 
-def draw_equity_curve(curve: pd.DataFrame) -> Line:
-    """净值曲线：x 轴是回测时间，y 轴是累计收益率(%)
+
+def draw_equity_curve(curve: pd.DataFrame, trades: Optional[pd.DataFrame] = None) -> Line:
+    """净值曲线：x 轴是回测时间，y 轴是累计收益率(%)，三角是买卖点
 
     Args:
         curve (pd.DataFrame): run_equity_curve(...).curve（DatetimeIndex + value /
             cum_return 两列）
+        trades (Optional[pd.DataFrame]): date / action / price 三列，来源同上。
+            三角标在**那天的累计收益率**上，不是成交价：这条曲线的纵轴是收益率，把
+            价格画上去得再叠一根坐标轴，而且"这笔买在曲线的哪个位置、后面是赚是亏"
+            正是要看的东西。符号和 K 线图共用一套（charts/markers.py）
 
     Returns:
         Line: pyecharts 折线图
@@ -29,6 +37,9 @@ def draw_equity_curve(curve: pd.DataFrame) -> Line:
     # 原始值是 float64，不截断的话 tooltip 会显示成 -17.470363289467
     values = [round(v, METRIC_PRECISION) for v in curve["cum_return"].tolist()]
     y_name = display_name("cum_return")
+    # 委托日期 -> 那天的累计收益率。用**四舍五入后**那份去取：折线画的就是这些点，
+    # 三角才不会浮在线外一格
+    cum_of = dict(zip(x_data, values))
 
     return (
         Line()
@@ -38,6 +49,11 @@ def draw_equity_curve(curve: pd.DataFrame) -> Line:
             values,
             is_symbol_show=False,
             label_opts=opts.LabelOpts(is_show=False),
+            markpoint_opts=opts.MarkPointOpts(
+                data=trade_markers(trades, cum_of.get),
+                # 默认标签会糊在图上；买卖点靠三角的方向和颜色区分就够了
+                label_opts=opts.LabelOpts(is_show=False),
+            ),
             markline_opts=opts.MarkLineOpts(
                 # 0% 那条分界线：曲线在上面就是赚的、下面就是亏的
                 data=[opts.MarkLineItem(y=0, name="盈亏分界")],

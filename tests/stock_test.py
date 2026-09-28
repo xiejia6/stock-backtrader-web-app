@@ -1,11 +1,13 @@
-"""K 线图（charts/stock.py）的叠加线与买卖点
+"""两张图怎么画：K 线图（charts/stock.py）的叠加线与买卖点、净值曲线（charts/results.py）
 
-这里盯的是两处只能"看输出"才发现的坑：
+这里盯的是几处只能"看输出"才发现的坑：
 
 - 策略自算的带子按**日期**对齐到类目轴，取不到的日子必须是 None 而不是 NaN ——
   pyecharts 把 NaN 原样写进 JSON，而 JSON 的 null 才是"这天没有数据"
 - 成交量那条 Bar 的 visualMap 用 seriesIndex 指的是**位置**不是名字：K 线上每多叠
   一条线，这个下标就得跟着数。写死的后果是成交量**静默**失去涨跌配色，不报错
+- 买卖点会出现在两张图上，纵轴量纲不同（K 线是成交价，曲线是那天的累计收益率）。
+  标错高度不会报错，三角只是飘在曲线外面
 
 断言走 dump_options() 而不是翻 pyecharts 的内部结构：那是浏览器真正收到的东西。
 """
@@ -15,6 +17,7 @@ import unittest
 
 import pandas as pd
 
+from charts.results import draw_equity_curve
 from charts.stock import draw_pro_kline
 
 
@@ -147,6 +150,67 @@ class MarkPointTest(unittest.TestCase):
                 },
             ],
         )
+
+
+def curve_frame() -> pd.DataFrame:
+    """run_equity_curve 那条曲线的形状：DatetimeIndex + value / cum_return 两列"""
+    return pd.DataFrame(
+        {"value": [100.0, 101.0, 99.0], "cum_return": [0.0, 1.0, -1.0]},
+        index=pd.to_datetime(["2024-02-05", "2024-02-06", "2024-02-07"]),
+    )
+
+
+class EquityCurveMarkerTest(unittest.TestCase):
+    """净值曲线上的买卖点：三角落在**那天的累计收益率**上，不是成交价"""
+
+    def setUp(self):
+        self.trades = pd.DataFrame(
+            [
+                {"date": "2024-02-05", "action": "BUY", "price": 9.1},
+                {"date": "2024-02-06", "action": "SELL", "price": 9.2},
+            ]
+        )
+
+    def marks(self, trades=None) -> list:
+        """曲线的纵轴只有一条 series，它的 markPoint 就是买卖点"""
+        return options_of(draw_equity_curve(curve_frame(), trades))["series"][0]["markPoint"]["data"]
+
+    def test_triangles_sit_on_their_cum_return(self):
+        """y 取的是曲线自己那天的值
+
+        顺手把 9.1 / 9.2（成交价）和 0.0 / 1.0（累计收益率）拉开距离：谁把 price 直接
+        当 y 传过来，这里就报红。0.0 那一天还顺手钉住"正好是 0 的收益率不能被当成没值"
+        """
+        self.assertEqual(
+            [m["coord"] for m in self.marks(self.trades)],
+            [["2024-02-05", 0.0], ["2024-02-06", 1.0]],
+        )
+
+    def test_marks_are_the_same_symbols_as_the_kline(self):
+        """两张图上的同一笔委托必须是同一套符号
+
+        纵轴不同是设计（价格 vs 收益率），但三角的朝向/颜色/大小不一样就是 bug ——
+        会让人怀疑有一张标错了。
+        """
+        kline = series_named(draw_pro_kline(kline_frame(), trades=self.trades), "日K")["markPoint"]["data"]
+        curve = self.marks(self.trades)
+
+        without_coord = [{k: v for k, v in mark.items() if k != "coord"} for mark in kline]
+        self.assertEqual([{k: v for k, v in mark.items() if k != "coord"} for mark in curve], without_coord)
+
+    def test_trade_outside_the_window_is_dropped(self):
+        """曲线覆盖不到的那天不画
+
+        委托只可能在回测区间内产生，正常取不到；但顺手画在 0 上会被读成"这天的收益率
+        是 0" —— 一个看着很合理的假信号。
+        """
+        trades = pd.DataFrame([{"date": "2024-03-01", "action": "BUY", "price": 9.1}])
+
+        self.assertEqual(self.marks(trades), [])
+
+    def test_no_trades_still_draws(self):
+        """一笔没成交的行情（比如平的行情里策略不下单）也得画得出来"""
+        self.assertEqual(self.marks(), [])
 
 
 class SplitDataTest(unittest.TestCase):

@@ -157,7 +157,13 @@ def main():
 
     if equity is not None:
         st.subheader(f"净值曲线 · {labels[picked]}")
-        st_pyecharts(draw_equity_curve(equity.curve), height="420px")
+        # 买卖点用的是上面那次**同一次**回测的委托（equity.trades），和 K 线上的三角
+        # 是同一批；纵轴量纲不一样，所以各画各的高度（见 charts/markers.py）
+        st_pyecharts(draw_equity_curve(equity.curve, equity.trades), height="420px")
+        st.caption(
+            "三角和上面 K 线图上的买卖点是同一批，买红卖绿。纵轴是**累计**收益率（相对窗口第一根 bar 的本金），"
+            "不是表格里那个年化收益率 —— 同一组参数这两个数不相等。"
+        )
 
 
 strategy_dict = load_strategy("./config/strategy.yaml")
