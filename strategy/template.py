@@ -19,6 +19,13 @@
 不用自己实现的钩子：``notify_order`` / ``notify_trade`` / ``stop`` / ``log`` 都由
 BaseStrategy 提供了。特别是不用再写 ``self.order = None`` —— 成交、取消、拒单三种
 情况下基类都会帮你把挂起委托清掉。
+
+图上要叠什么线也是可选的，两个钩子各管一类：
+
+- ``overlay_periods()``：日线均线，只要给个周期，图表层自己按 close 现算
+- ``overlay_series()``：策略自己算出来的序列，按日期交上去。**策略判信号用的是自己
+  聚合/计算出来的值时，必须走这个**（见 strategy/boll_rsi.py 的周布林带）—— 让
+  图表层拿 ``overlay_periods`` 重新实现一遍必然和策略那份发散
 """
 
 from typing import Dict, List, Tuple
@@ -71,9 +78,25 @@ class TemplateStrategy(BaseStrategy):
         return {"收盘价": round(self.dataclose[0], 3), f"MA{self.params.maperiod}": round(self.ma[0], 3)}
 
     def overlay_periods(self) -> List[Tuple[str, int]]:
-        """定时监控行情图上叠加的均线：[(图例名, 周期)]
+        """行情图上叠加的日线均线：[(图例名, 周期)]
 
         不实现就只画裸 K 线。图是按 close 现算 rolling(period).mean() 的
-        （charts/email_chart.py），周期要和上面用的指标一致。
+        （charts/email_chart.py 和 charts/stock.py），周期要和上面用的指标一致。
+        图例名走 utils/labels.OVERLAY_LABELS 映射成中文，没收录的原样显示。
         """
         return [(f"MA{self.params.maperiod}", self.params.maperiod)]
+
+    def overlay_series(self) -> List[Tuple[str, Dict[str, float]]]:
+        """策略自己算出来的叠加线：[(图例名, {ISO 日期: 值})]
+
+        overlay_periods() 表达不了的东西放这里。本模板没有这类线，所以不实现；
+        需要时照下面写 —— 关键是**值要和判信号用的是同一个数**：
+
+            self._bands["My line"] = {}
+            # 每根 bar 上：self._bands["My line"][date.isoformat()] = round(value, 3)
+            return [(label, dict(values)) for label, values in self._bands.items()]
+
+        三条约定（详见 strategy/base.py 的 docstring）：取整到 3 位、没值就不放键、
+        图例名必须是 ASCII。
+        """
+        return []

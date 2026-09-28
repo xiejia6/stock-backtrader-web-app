@@ -38,7 +38,16 @@ CURVE_LABELS = {
     "cum_return": "累计收益率(%)",
 }
 
-LABELS = {**PARAM_LABELS, **METRIC_LABELS, **CURVE_LABELS}
+# 策略自算叠加线（strategy/base.overlay_series）的中文名，键是策略交出来的 ASCII
+# 图例名。**只能用在这张图是浏览器渲染的 pyecharts 上**：邮件图由 matplotlib 画，
+# 容器里没有中文字体，中文会渲染成方块，所以邮件图的图例名必须保持 ASCII（见
+# charts/email_chart.py 的模块说明）。未收录的名字由 display_name 原样返回。
+OVERLAY_LABELS = {
+    "BB mid": "周布林中轨",
+    "BB low": "周布林下轨",
+}
+
+LABELS = {**PARAM_LABELS, **METRIC_LABELS, **CURVE_LABELS, **OVERLAY_LABELS}
 
 # 策略名与行情选项的中文展示名。这些值是回测和取数的**入参**（config/strategy.yaml
 # 的键要拼成 MaStrategy 类名，period/adjust 直接透传给取数接口），所以只能在展示层

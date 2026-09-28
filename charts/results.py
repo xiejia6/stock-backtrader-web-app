@@ -19,7 +19,7 @@ def draw_equity_curve(curve: pd.DataFrame) -> Line:
     """净值曲线：x 轴是回测时间，y 轴是累计收益率(%)
 
     Args:
-        curve (pd.DataFrame): run_equity_curve 的返回值（DatetimeIndex + value /
+        curve (pd.DataFrame): run_equity_curve(...).curve（DatetimeIndex + value /
             cum_return 两列）
 
     Returns:

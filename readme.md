@@ -10,7 +10,7 @@
 
 - **数据获取** - 走 [baostock](http://baostock.com) 获取A股与沪深ETF行情（见[取数为什么换成baostock](#取数为什么换成baostock)）
 - **策略回测** - 利用Backtrader框架测试交易策略表现
-- **结果可视化** - 使用Pyecharts生成专业图表展示：K线图 + 参数网格的指标表格 + 逐bar净值曲线
+- **结果可视化** - 使用Pyecharts生成专业图表展示：K线图（选完代码即出，回测后叠上策略的线与买卖点）+ 参数网格的指标表格 + 逐bar净值曲线
 - **交互界面** - 基于Streamlit构建友好的Web操作环境
 - **定时监控** - 按cron表达式定时对固定股票跑定参策略，判断当前是否达到买卖点
 - **邮件通知** - 达到买卖点时发送含策略结果、走势图与目标买卖价的邮件，收件人可按任务分别配置
@@ -115,22 +115,27 @@ python -m unittest tests.processing_test
 
 # 侧边栏的佣金单位换算、详细模式开关（三个框的显隐与关掉后不许留旧值）
 python -m unittest tests.sidebar_test
+
+# 两张图怎么画：邮件图的叠加线（策略自算的序列 vs 按周期现算的均线、窗口外的点跳过）、
+# K线的带子对齐与 null、成交量的visualMap下标、买卖点markPoint
+python -m unittest tests.email_chart_test tests.stock_test
 ```
 
-这四份能离线跑，一条命令跑完：
+这六份能离线跑，一条命令跑完：
 
 ```bash
-python -m unittest tests.data_test tests.processing_test tests.sidebar_test tests.monitor_test
+python -m unittest tests.data_test tests.processing_test tests.sidebar_test tests.monitor_test \
+  tests.email_chart_test tests.stock_test
 ```
 
-**要联网的**是跑真实行情的那三份策略测试（`ma_test` / `macross_test` / `boll_rsi_adx_test`，
+**要联网的**是跑真实行情的那三份策略测试（`ma_test` / `macross_test` / `boll_rsi_test`，
 走项目自己的取数，断言的是"跑得动"而不是具体数值 —— 数值随行情变，钉死只会让它天天红）：
 
 ```bash
-python -m unittest tests.ma_test tests.macross_test tests.boll_rsi_adx_test
+python -m unittest tests.ma_test tests.macross_test tests.boll_rsi_test
 ```
 
-`tests/__init__.py`特意做成懒加载，就是为了让上面那四份离线用例不去碰它们。
+`tests/__init__.py`特意做成懒加载，就是为了让上面那六份离线用例不去碰它们。
 
 ## 支持的策略
 
@@ -138,8 +143,10 @@ python -m unittest tests.ma_test tests.macross_test tests.boll_rsi_adx_test
 
 - **MA策略** - 基于单一移动平均线的趋势跟踪策略
 - **MACross策略** - 基于快慢双均线交叉的信号策略
-- **BollRsiAdx策略** - 周布林带下轨抄底、中轨离场，用RSI和ADX做过滤。**数据周期选日线**：
-  布林带的"周"是策略自己在`next()`里按ISO周聚合出来的，喂月线进去会退化成"每根bar自成一周期"
+- **BollRsi策略** - 周布林带下轨抄底、中轨离场，用RSI做过滤。**数据周期选日线**：
+  布林带的"周"是策略自己在`next()`里按ISO周聚合出来的，喂月线进去会退化成"每根bar自成一周期"。
+  邮件图和回测页的K线上都会叠出这条带子（中轨+下轨），走的是`overlay_series()`——
+  **图上画的就是判信号用的那两个数**，不是图表层另算一遍的近似
 
 ## 参数配置指南
 
@@ -265,15 +272,25 @@ python -m unittest tests.ma_test tests.macross_test tests.boll_rsi_adx_test
 这些值要映射成baostock的`d`/`w`/`m`、要拼成`MaStrategy`这样的类名，翻译了就会报错。
 所以周期、复权、策略这类下拉用的是`format_func` —— 只换显示的文字，返回值不变。
 
-### 「策略回测」那一块出什么
+### 页面从上到下有什么
 
-点「开始回测」后是三样东西，从上到下：
+取数一完成就会看到 K 线图，剩下的要等点了「开始回测」：
 
-1. **参数网格的指标表格** —— 每组参数一行，末尾几列是年化收益率、最大回撤、夏普，最大值高亮。
-2. **「净值曲线参数组」下拉** —— 表格里二十来行，想看哪组的曲线就在这儿挑一组。
-   默认选中**表格里年化收益率最高的那组**（挑最优的这件事不该让人自己找）；换了策略、
-   没点「开始回测」时这一节整个不显示，免得把上一个策略的参数套到新策略上。
-3. **净值曲线** —— 横轴是**回测时间**（逐bar），纵轴是**累计收益率**，零轴画了条虚线。
+1. **K线图** —— 取数一完成就画出来，**选完代码就能看到走势，不用先跑回测**。
+   常驻MA5/10/20/30；点过「开始回测」之后，同一个位置会再叠上策略自己算的线
+   （BollRsi的周布林带是虚线）和回测区间内的历史买卖点（买红卖绿）。叠哪一组带子
+   跟着下面「净值曲线参数组」走，换一组图就跟着换。
+2. **「策略回测」那一块** —— 点「开始回测」后出三样东西，从上到下：
+   1. **参数网格的指标表格** —— 每组参数一行，末尾几列是年化收益率、最大回撤、夏普，最大值高亮。
+   2. **「净值曲线参数组」下拉** —— 表格里二十来行，想看哪组的曲线就在这儿挑一组。
+      默认选中**表格里年化收益率最高的那组**（挑最优的这件事不该让人自己找）；换了策略、
+      没点「开始回测」时这一节整个不显示，免得把上一个策略的参数套到新策略上。
+   3. **净值曲线** —— 横轴是**回测时间**（逐bar），纵轴是**累计收益率**，零轴画了条虚线。
+
+> K线为什么读起来是"倒着"写的：它的位置在「策略回测」**之前**，但带子要等下面那次单组
+> 回测算完才拿得到。所以代码里先在顶部建一个`st.empty()`占位符，脚本末尾才把图填进去 ——
+> `st.empty()`的内容渲染在**建它的位置**，和写它的位置无关。`tests/processing_test.py`
+> 的`KlinePlacementTest`钉住了这一点。
 
 > 曲线是**累计**收益率（相对窗口第一根bar的净值，也就是期初本金），表格里那个「收益率」
 > 是backtrader的`rnorm100`，也就是**年化**。同一组参数这两个数不一样是正常的，
@@ -374,7 +391,7 @@ HTTP接口不一样：**它不抛异常**，而是返回一个`error_code != "0"
 
 - 策略的`next()`依赖持仓状态（`not self.position`才买），只有把历史完整跑一遍，最后一根bar上的动作才等价于"当下该不该动手"
 - 这样做顺带得到天然去重：买入后策略进入持仓态，后续bar不会再报买入，只有状态翻转才会产生新动作
-- `BaseStrategy.signal_context()` / `overlay_periods()`提供邮件里要展示的指标快照和图上要叠加的均线
+- `BaseStrategy.signal_context()`提供邮件里要展示的指标快照；图上叠什么线有两个钩子：`overlay_periods()`给周期、图表层按close现算日线均线，`overlay_series()`直接交出策略自己算出来的序列（周布林带走这条）
 
 信号有三种：🔴买入 / 🟢卖出 / ⚪无操作。
 
@@ -414,7 +431,8 @@ HTTP接口不一样：**它不抛异常**，而是返回一个`error_code != "0"
 ### 邮件
 
 正文包含策略结果（代码、策略与参数、信号、信号价、最新收盘与涨跌幅、当前持仓、指标快照），
-内嵌一张最近120根bar的走势图，图上标出历史买卖点并叠加策略用到的均线。
+内嵌一张最近120根bar的走势图，图上标出历史买卖点并叠加策略用到的线（日线均线，以及策略
+自己算出来的序列——比如BollRsi的周布林带）。
 
 几点实现上的取舍：
 

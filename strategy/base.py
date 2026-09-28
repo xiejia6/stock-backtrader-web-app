@@ -30,6 +30,26 @@ class BaseStrategy(bt.Strategy):
         """
         return []
 
+    def overlay_series(self) -> List[Tuple[str, Dict[str, float]]]:
+        """策略自己算出来的叠加线：[(图例名, {ISO 日期: 值})]
+
+        和 overlay_periods() 的分工：那个只能表达"按周期对 close 现算日线均线"，
+        表达不了策略自算的序列（BollRsi 的周布林带 —— ISO 周边界、当周用当前 bar 的
+        收盘价代表，只有策略那一份实现）。这里把策略**实际用来判信号**的那条线原样
+        交出去，图表层不再自己聚合一遍，两处才不会慢慢发散。
+
+        约定：
+        - 值就是判信号用的那个数（写入前已取整到 3 位，和 signal_context 同口径）
+        - 某天没有值就不放这个键（样本没攒够 / 那天在回测窗口之外），调用方按
+          "取不到 = 无值"处理，不要塞 None
+        - **图例名必须是 ASCII**：邮件图是 matplotlib 画的，容器里没有中文字体
+          （见 charts/email_chart.py 的模块说明），中文会渲染成方块
+
+        Returns:
+            List[Tuple[str, Dict[str, float]]]: [(图例名, {日期: 值})]，默认无
+        """
+        return []
+
     def log(self, txt: str, dt: Optional[bt.datetime.date] = None, doprint: bool = False) -> None:
         """Logging function for this strategy"""
         if self.params.printlog or doprint:

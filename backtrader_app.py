@@ -5,10 +5,21 @@ from charts import draw_equity_curve, draw_pro_kline
 from frames import akshare_selector_ui, backtrader_selector_ui, params_selector_ui
 from monitor.scheduler import start_scheduler
 from utils.data import to_backtrader_df
-from utils.labels import METRIC_PRECISION, N_METRICS, combo_label, display_name, strategy_name
+from utils.labels import (
+    METRIC_PRECISION,
+    N_METRICS,
+    combo_label,
+    display_name,
+    strategy_name,
+)
 from utils.load import load_strategy
 from utils.logs import logger
-from utils.processing import clear_market_data, gen_market_data, run_backtrader, run_equity_curve
+from utils.processing import (
+    clear_market_data,
+    gen_market_data,
+    run_backtrader,
+    run_equity_curve,
+)
 from utils.schemas import AkshareParams, StrategyBase
 
 st.set_page_config(page_title="股票回测", page_icon=":chart_with_upwards_trend:", layout="wide")
@@ -63,11 +74,11 @@ def main():
         retry_button(ak_params, key="retry_fetch_empty")
         return
 
-    # 标的名和 K 线来自同一个响应，捎带上它不额外发请求（见 utils.data.MarketData）。
-    # 拉过 515080 又拉过 000001 之后，光看 K 线是分不出哪张是哪张的
-    st.subheader(f"K 线图 · {market.name}" if market.name else "K 线图")
-    kline = draw_pro_kline(stock_df)
-    st_pyecharts(kline, height="500px")
+    # K 线的位置留在「策略回测」之前：选完代码就该看到走势，不该等回测。
+    # 但带子和买卖点来自下面那次单组回测（要哪组参数得等表格出来才定得下来），所以这里
+    # 先建一个占位符把位置占住，脚本末尾再把图填进去 —— st.empty() 的内容渲染在**建它
+    # 的位置**，和写它的位置无关，脚本体顺序反着来也不会把它挤到页面下面去。
+    kline_slot = st.empty()
 
     st.subheader("策略回测")
     name = st.selectbox("策略", list(strategy_dict.keys()), format_func=strategy_name)
@@ -80,6 +91,8 @@ def main():
     run = st.session_state.get("backtest")
     # 换了策略但没点「开始回测」时不显示：记下的那组参数是给上一个策略的，套到新策略上
     # 要么报未知参数，要么算出个没意义的结果
+    equity = None
+    labels, picked = [], 0
     if run is not None and run[0] == name:
         params = run[1]
         logger.info(f"market: {ak_params}")
@@ -90,34 +103,61 @@ def main():
             par_df = run_backtrader(stock_bt_df, strategy, bt_params)
         except ValueError as e:
             # 回测区间和行情没有重叠时 backtrader 会抛一个看不懂的 IndexError，这里已经
-            # 换成一句人话（见 utils.processing._build_cerebro），原样转给用户
+            # 换成一句人话（见 utils.processing._build_cerebro），原样转给用户。
+            # 注意不能 return：上面那个 K 线占位符还没回填，建了不写就是页面上的一块空白
             st.warning(str(e))
-            return
+            par_df = None
 
-        par_df_display = par_df.rename(columns=display_name)
-        metric_cols = par_df_display.columns[-N_METRICS:]
-        st.dataframe(
-            par_df_display.style.format(f"{{:.{METRIC_PRECISION}f}}", subset=metric_cols).highlight_max(
-                subset=metric_cols
+        if par_df is not None:
+            par_df_display = par_df.rename(columns=display_name)
+            metric_cols = par_df_display.columns[-N_METRICS:]
+            st.dataframe(
+                par_df_display.style.format(f"{{:.{METRIC_PRECISION}f}}", subset=metric_cols).highlight_max(
+                    subset=metric_cols
+                )
             )
-        )
 
-        # 净值曲线画哪一组参数。默认选表格里年化收益率最高的那组 —— 二十来行里挑一行
-        # 不该让人自己找。默认值只在首次渲染时生效，之后跟着用户的选择走
-        param_cols = list(par_df.columns[:-N_METRICS])
-        labels = [combo_label(row, param_cols) for _, row in par_df.iterrows()]
-        picked = st.selectbox(
-            "净值曲线参数组",
-            range(len(labels)),
-            index=int(par_df["return"].idxmax()),
-            format_func=lambda i: labels[i],
+            # 净值曲线画哪一组参数。默认选表格里年化收益率最高的那组 —— 二十来行里挑一行
+            # 不该让人自己找。默认值只在首次渲染时生效，之后跟着用户的选择走。
+            # 它同时也是**K 线**上叠哪一组带子的依据：两张图看的是同一组参数
+            param_cols = list(par_df.columns[:-N_METRICS])
+            labels = [combo_label(row, param_cols) for _, row in par_df.iterrows()]
+            picked = st.selectbox(
+                "净值曲线参数组",
+                range(len(labels)),
+                index=int(par_df["return"].idxmax()),
+                format_func=lambda i: labels[i],
+            )
+            # 单组参数再跑一遍拿逐 bar 净值（见 run_equity_curve）；标签是中文的，参数值要
+            # 转回 int 喂给 backtrader
+            one = StrategyBase(name=name, params={col: int(par_df.loc[picked, col]) for col in param_cols})
+            equity = run_equity_curve(stock_bt_df, one, bt_params)
+
+    # 回填 K 线。没跑过回测（或刚换了策略）就是一张裸 K 线：带子是策略按**某一组**参数
+    # 算出来的，那一组还没定就没得叠
+    with kline_slot.container():
+        # 标的名和行情来自同一个响应，捎带上它不额外发请求（见 utils.data.MarketData）：
+        # 拉过 515080 又拉过 000001 之后，光看 K 线是分不出哪张是哪张的
+        st.subheader(f"K 线图 · {market.name}" if market.name else "K 线图")
+        st_pyecharts(
+            draw_pro_kline(
+                stock_df,
+                overlays=equity.overlays if equity is not None else {},
+                trades=equity.trades if equity is not None else None,
+            ),
+            height="500px",
         )
-        # 单组参数再跑一遍拿逐 bar 净值（见 run_equity_curve）；标签是中文的，参数值要
-        # 转回 int 喂给 backtrader
-        one = StrategyBase(name=name, params={col: int(par_df.loc[picked, col]) for col in param_cols})
-        curve = run_equity_curve(stock_bt_df, one, bt_params)
+        if equity is not None:
+            st.caption(
+                "虚线是策略自己算出来的叠加线（周布林带的「周」由策略按 ISO 周聚合），只覆盖左侧回测区间；"
+                "三角是这段区间里的历史买卖点，买红卖绿。换「净值曲线参数组」会跟着换一组线。"
+            )
+        else:
+            st.caption("点上面的「开始回测」，这张图上会叠出策略自己算的线（比如周布林带）和回测区间内的历史买卖点。")
+
+    if equity is not None:
         st.subheader(f"净值曲线 · {labels[picked]}")
-        st_pyecharts(draw_equity_curve(curve), height="420px")
+        st_pyecharts(draw_equity_curve(equity.curve), height="420px")
 
 
 strategy_dict = load_strategy("./config/strategy.yaml")

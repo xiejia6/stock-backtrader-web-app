@@ -5,7 +5,7 @@
 
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from utils.schemas import AkshareParams
 
@@ -89,10 +89,26 @@ class JobConfig(BaseModel):
 
 
 class Overlay(BaseModel):
-    """行情图上要叠加的均线"""
+    """行情图上要叠加的一条线
+
+    两种来源，**恰给其一**（见 _exactly_one_source）：
+    - period: 日线均线，图表层拿 close 现算 rolling(period).mean()
+    - values: 策略自己算出来的序列 {ISO 日期: 值}，图表层按日期取值。日期字符串和
+      TradePoint.date 是同一种形状；策略自算的周布林带就是这一类（见
+      strategy/base.py 的 overlay_series）。取不到某个日期 = 该日无值
+    """
 
     label: str
-    period: int
+    period: Optional[int] = None
+    values: Optional[Dict[str, float]] = None
+
+    @model_validator(mode="after")
+    def _exactly_one_source(self) -> "Overlay":
+        """两个都给：图表层不知道该听谁的；都不给：会在 pandas 里以 rolling(None)
+        炸掉，报错指不回这里"""
+        if (self.period is None) == (self.values is None):
+            raise ValueError(f"Overlay {self.label!r} 的 period 与 values 必须恰好给一个")
+        return self
 
 
 class TradePoint(BaseModel):

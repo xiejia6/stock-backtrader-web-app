@@ -1,5 +1,5 @@
 import logging
-from typing import List
+from typing import Dict, List, NamedTuple
 
 import backtrader as bt
 import backtrader.analyzers as btanalyzers
@@ -291,6 +291,45 @@ def run_backtrader(stock_df: pd.DataFrame, strategy: StrategyBase, bt_params: Ba
     return par_df
 
 
+class EquityResult(NamedTuple):
+    """单组参数那一趟回测的采样结果
+
+    三样东西来自**同一次**回测：净值曲线、策略自算的叠加线、买卖点。分开跑两次的话
+    _build_cerebro 里"本金兜底和下单方式只有一份实现"这个前提就断了 —— 同一条曲线和
+    同一张 K 线可能说的不是一回事。
+    """
+
+    curve: pd.DataFrame
+    # {图例名: {ISO 日期: 值}}，来自 strategy.base.overlay_series。没有自算序列的策略
+    # （Ma / MaCross）就是空 dict，K 线照旧只画均线 + 买卖点
+    overlays: Dict[str, Dict[str, float]]
+    # date / action / price 三列，按时间序。空行情或一笔没成交时是空表
+    trades: pd.DataFrame
+
+
+def _trades_of(broker: bt.BrokerBase) -> pd.DataFrame:
+    """这一趟回测里策略发出的每一笔委托 -> date / action / price
+
+    记的是**下单那根 bar** 的收盘价（市价单下一根 bar 开盘才成交），和
+    monitor/signals.py::SignalRecorder 是同一套口径 —— 邮件图和页面 K 线上的三角标
+    必须落在同一根 bar 的同一个价位。
+
+    读 broker.orders 而不是新加一个 analyzer：backtrader 在**建单时**就 append
+    （backtrader/brokers/bbroker.py 的 buy()/sell()），所以最后一根 bar 上刚下的那笔
+    也在里面，不需要 SignalRecorder.flush 那样的补发（那边走的是"下一根 bar 才派发"
+    的通知队列，最后一笔会留在队列里）。
+    """
+    rows = [
+        (
+            bt.num2date(order.created.dt).date().isoformat(),
+            "BUY" if order.isbuy() else "SELL",
+            round(float(order.created.price), 3),
+        )
+        for order in broker.orders
+    ]
+    return pd.DataFrame(rows, columns=["date", "action", "price"])
+
+
 class EquityRecorder(bt.Analyzer):
     """每根 bar 记一次账户净值
 
@@ -313,16 +352,19 @@ class EquityRecorder(bt.Analyzer):
 
 
 @st.cache_data(hash_funcs={StrategyBase: model_hash_func, BacktraderParams: model_hash_func})
-def run_equity_curve(stock_df: pd.DataFrame, strategy: StrategyBase, bt_params: BacktraderParams) -> pd.DataFrame:
-    """跑单组参数，返回逐 bar 的净值曲线
+def run_equity_curve(stock_df: pd.DataFrame, strategy: StrategyBase, bt_params: BacktraderParams) -> EquityResult:
+    """跑单组参数，返回逐 bar 的净值曲线 + 策略自算的叠加线 + 买卖点
 
-    页面上「收益率随时间」那张图用它。**不是**从 run_backtrader 的结果里取的：那边走
-    optstrategy 扫参数网格，只把最后的总指标带回来，逐 bar 的净值在 cerebro.run()
-    返回时就没了；要让网格里每组都记一条，又得多存 20 倍的数据。这里为**一组**参数
-    再跑一遍，几十毫秒，和网格那次一起被缓存住。
+    页面上「收益率随时间」那张图和 K 线图上叠的带子都从这一次回测里取。**不是**从
+    run_backtrader 的结果里取的：那边走 optstrategy 扫参数网格，只把最后的总指标
+    带回来，逐 bar 的净值在 cerebro.run() 返回时就没了；要让网格里每组都记一条，又得
+    多存 20 倍的数据。这里为**一组**参数再跑一遍，几十毫秒，和网格那次一起被缓存住。
 
     本金、佣金、下单方式都走同一个 _build_cerebro，所以曲线换算出来的收益率和表格里
     那一行是同一套口径（注意表格列是**年化**收益率，曲线是**累计**收益率，数值不等）。
+
+    叠加线**不在**这里重算：策略自己算的那份才是判信号用的那份（周线聚合只在策略里
+    实现一次），跑完直接问策略要，见 strategy/base.py 的 overlay_series。
 
     Args:
         stock_df (pd.DataFrame): 已规范化的行情（英文列名 + DatetimeIndex）
@@ -331,8 +373,8 @@ def run_equity_curve(stock_df: pd.DataFrame, strategy: StrategyBase, bt_params: 
         bt_params (BacktraderParams): 回测参数，同 run_backtrader
 
     Returns:
-        pd.DataFrame: DatetimeIndex 是每根 bar 的日期，两列：value（净值）与
-            cum_return（相对第一根 bar 的累计收益率，%）
+        EquityResult: 见它的字段说明。注意 overlays / trades 只覆盖**回测区间**，
+            而 K 线画的是取数区间，两者可以不一样
     """
     cerebro = _build_cerebro(stock_df, bt_params)
     cerebro.addstrategy(_strategy_class(strategy.name), **strategy.params)
@@ -340,10 +382,17 @@ def run_equity_curve(stock_df: pd.DataFrame, strategy: StrategyBase, bt_params: 
     strat = cerebro.run(maxcpus=1)[0]
 
     recorder: EquityRecorder = strat.analyzers.equity
+    # 策略自算的序列：收尾时一次性取（逐 bar 取等于把同一份字典搬几百次）。
+    # 没有实现 overlay_series 的策略这里就是空 dict
+    overlays = dict(strat.overlay_series())
+    trades = _trades_of(cerebro.broker)
+
     value = pd.Series(recorder.values, index=pd.to_datetime(recorder.dates), name="value")
     if value.empty:
         # _build_cerebro 已经挡掉了"区间里一根 bar 都没有"，这里只是不让下面的
         # value.iloc[0] 在别的调用姿势下抛
-        return pd.DataFrame({"value": [], "cum_return": []}, index=pd.DatetimeIndex([]))
+        empty = pd.DataFrame({"value": [], "cum_return": []}, index=pd.DatetimeIndex([]))
+        return EquityResult(curve=empty, overlays=overlays, trades=trades)
     # 收益率相对**第一根 bar 的净值**算（也就是期初本金），第一点恒为 0
-    return pd.DataFrame({"value": value, "cum_return": (value / value.iloc[0] - 1) * 100})
+    curve = pd.DataFrame({"value": value, "cum_return": (value / value.iloc[0] - 1) * 100})
+    return EquityResult(curve=curve, overlays=overlays, trades=trades)

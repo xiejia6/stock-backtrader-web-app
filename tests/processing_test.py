@@ -73,7 +73,9 @@ processing.fetch_market_data = fake_fetch
 _cached_market_data(params)
 _cached_market_data(params)
 retry_button(params, key="retry_fetch_error")
-""".format(root=_ROOT)
+""".format(
+    root=_ROOT
+)
 
 
 def no_trade_df(periods: int = 120) -> pd.DataFrame:
@@ -455,7 +457,7 @@ class EquityCurveTest(unittest.TestCase):
         df = trending_df()
         params = make_params(full_position=True)
 
-        curve = run_equity_curve(df, self.ma, params)
+        curve = run_equity_curve(df, self.ma, params).curve
 
         window = df.loc[params.start_date : params.end_date]
         self.assertNotEqual(len(window), 0, "前置条件：这个窗口里得有 K 线")
@@ -470,7 +472,7 @@ class EquityCurveTest(unittest.TestCase):
         """
         df = no_trade_df()
 
-        curve = run_equity_curve(df, self.ma, make_params(start_cash=100, full_position=True))
+        curve = run_equity_curve(df, self.ma, make_params(start_cash=100, full_position=True)).curve
 
         self.assertEqual(set(curve["cum_return"]), {0.0}, "一笔都没成交，收益率应该恒为 0")
         self.assertEqual(set(curve["value"]), {full_position_cash(df)}, "曲线用的本金不是兜底后的那个")
@@ -481,7 +483,7 @@ class EquityCurveTest(unittest.TestCase):
         和 run_backtrader 的 test_detailed_mode_keeps_the_capital_you_typed 是同一条
         口径 —— 曲线和表格必须说的是同一件事。
         """
-        curve = run_equity_curve(no_trade_df(), self.ma, make_params(start_cash=100, full_position=False))
+        curve = run_equity_curve(no_trade_df(), self.ma, make_params(start_cash=100, full_position=False)).curve
 
         self.assertEqual(set(curve["value"]), {100.0})
         self.assertEqual(set(curve["cum_return"]), {0.0})
@@ -492,7 +494,7 @@ class EquityCurveTest(unittest.TestCase):
         实测（2026-09-24，200 根正弦行情、maperiod=15、本金 10 万全仓）：末点 -17.47%。
         表格里同一组参数的年化收益率是 -21.49% —— 口径不同（年化 vs 累计），别拿来比数值。
         """
-        curve = run_equity_curve(trending_df(), self.ma, make_params(start_cash=100000, full_position=True))
+        curve = run_equity_curve(trending_df(), self.ma, make_params(start_cash=100000, full_position=True)).curve
 
         self.assertEqual(curve["cum_return"].iloc[0], 0.0, "第一个点就是期初，那根 bar 还没成交")
         self.assertNotEqual(set(curve["cum_return"]), {0.0}, "有成交却画出一条平线，净值没记上")
@@ -566,7 +568,9 @@ import tests.processing_test as t
 backtrader_app.start_scheduler = lambda: None
 backtrader_app.gen_market_data = t.fake_market
 backtrader_app.main()
-""".format(root=_ROOT)
+""".format(
+    root=_ROOT
+)
 
 
 class ResultsBlockTest(unittest.TestCase):
@@ -660,3 +664,66 @@ class ResultsBlockTest(unittest.TestCase):
         self.assertEqual(list(self.at.exception), [])
         self.assertEqual(len(self.at.dataframe), 1, "换一组参数看曲线，表格被清掉了")
         self.assertEqual(self.box("净值曲线参数组").value, 1)
+
+
+class KlinePlacementTest(unittest.TestCase):
+    """K 线的位置：取数完就在，而且一直在最上面
+
+    这段布局单测看不见 —— 只能开页面才知道。它回归的是两件真发生过的事：
+
+    1. K 线一度被挪到「净值曲线参数组」下拉之后（带子要按那一组参数算），于是**没点过
+       「开始回测」就看不到任何走势图**，选完代码页面上一片空
+    2. 挪回来不能靠"把渲染代码搬上去"：带子得等下面那次回测算完才拿得到。这里用的是
+      占位符 —— `st.empty()` 建的坑位在页面顶部，内容最后才写进去。脚本里读起来是
+      倒着的，所以要靠这条用例钉住"渲染出来确实是第一个"
+    """
+
+    def setUp(self):
+        self._cwd = os.getcwd()
+        self.at = AppTest.from_string(_PAGE_SCRIPT)
+        self.at.run()
+        self.assertEqual(list(self.at.exception), [], "整页脚本自己抛异常了")
+
+    def tearDown(self):
+        os.chdir(self._cwd)
+        page = sys.modules.get("backtrader_app")
+        if page is not None:
+            from monitor.scheduler import start_scheduler
+            from utils.processing import gen_market_data
+
+            page.start_scheduler = start_scheduler
+            page.gen_market_data = gen_market_data
+
+    def headings(self) -> list:
+        return [h.value for h in self.at.subheader]
+
+    def kline_caption(self) -> str:
+        """K 线图下面那句说明
+
+        侧边栏的 caption 也在这同一个列表里（「佣金 0 · 按可用资金全仓买入…」），
+        按下标取会脆，所以按内容找。
+        """
+        for caption in self.at.caption:
+            if "叠加线" in caption.value or "开始回测" in caption.value:
+                return caption.value
+        raise AssertionError(f"没找到 K 线的说明文字：{[c.value for c in self.at.caption]}")
+
+    def test_kline_is_there_before_any_backtest(self):
+        """还没点「开始回测」：K 线已经在最上面"""
+        self.assertEqual(self.headings()[0][:4], "K 线图", "选完代码没看到 K 线")
+        self.assertEqual(len(self.headings()), 2, f"没回测时不该有别的结果区：{self.headings()}")
+        self.assertEqual(len(self.at.get("component_instance")), 1, "没回测时应该只有 K 线一张图")
+        # 空的坑位建了不写就是一块空白，所以那张图必须有内容
+        self.assertIn("开始回测", self.kline_caption(), "没回测时的说明文字不对")
+
+    def test_band_appears_without_moving_the_kline(self):
+        """点完「开始回测」：带子叠上去，但 K 线还在第一个，没被挤到表格下面去"""
+        button = [b for b in self.at.button if b.label == "开始回测"]
+        self.assertEqual(len(button), 1, "没找到「开始回测」按钮")
+        button[0].click().run()
+
+        self.assertEqual(list(self.at.exception), [])
+        self.assertEqual(self.headings()[0][:4], "K 线图", "回测之后 K 线被挤到下面去了")
+        self.assertEqual(self.headings()[-1][:4], "净值曲线", "净值曲线不在最后")
+        self.assertEqual(len(self.at.get("component_instance")), 2, "回测之后应该是 K 线 + 净值曲线两张图")
+        self.assertIn("叠加线", self.kline_caption(), "带子叠上去了，说明文字还是旧的")

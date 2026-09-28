@@ -12,9 +12,10 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from pydantic import ValidationError
 
 from monitor import notify, runner, signals, store
-from monitor.schemas import JobConfig, RunRecord, SmtpConfig
+from monitor.schemas import JobConfig, Overlay, RunRecord, SmtpConfig
 from utils.data import FETCH_ATTEMPTS, BaostockError
 
 # 取数失败的替身。真跑起来网络出问题时抛的就是这个（baostock 的失败不抛异常、
@@ -96,6 +97,40 @@ class SignalTest(unittest.TestCase):
         """未知策略名应显式报错，而不是静默返回无信号"""
         with self.assertRaises(KeyError):
             signals.detect_signal(make_stock_df([10.0] * 60), "NoSuchStrategy", {})
+
+    def test_boll_rsi_overlays_are_a_series(self):
+        """BollRsi 的周布林带走 values 那条路，日线的 rolling(N).mean() 表达不了它
+
+        200 根日线约 28 周，够 bb_period=20 的带子攒出来了。
+        """
+        params = {"bb_period": 20, "bb_devfactor": 2, "rsi_period": 14, "rsi_threshold": 30}
+        result = signals.detect_signal(make_stock_df([10.0] * 200), "BollRsi", params)
+
+        self.assertEqual([o.label for o in result.overlays], ["BB mid", "BB low"])
+        for overlay in result.overlays:
+            self.assertIsNone(overlay.period)
+            self.assertEqual(overlay.values[result.bar_date], 10.0, "横盘行情里中轨和上下轨都该落在 10 元")
+
+
+class OverlayTest(unittest.TestCase):
+    """叠加线：period（日线均线）与 values（策略自算的序列）恰给其一
+
+    两个字段是"或"的关系，谁也没给是**静默**出错的地方：图表层会在 pandas 里
+    rolling(None) 炸掉，报错指不回这里。配置文件反序列化不受影响 —— Overlay 只在一个
+    信号结果的构造点出现，从不落库（store.py 存的是 JobConfig / RunRecord / SmtpConfig）。
+    """
+
+    def test_both_sources_is_an_error(self):
+        with self.assertRaises(ValidationError):
+            Overlay(label="x", period=20, values={"2024-01-01": 1.0})
+
+    def test_no_source_is_an_error(self):
+        with self.assertRaises(ValidationError):
+            Overlay(label="x")
+
+    def test_either_source_alone_is_fine(self):
+        self.assertEqual(Overlay(label="x", period=20).period, 20)
+        self.assertEqual(Overlay(label="x", values={"2024-01-01": 1.0}).values, {"2024-01-01": 1.0})
 
 
 class StoreTest(unittest.TestCase):

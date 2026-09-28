@@ -18,6 +18,12 @@
 3. **RSI 按数据源周期（日线）算**。需求里"周"只限定布林带。想改成周线，把 self.rsi
    换成 _week_closes 上现算的值即可。
 
+4. **prenext 也要推进周线状态**。_update_weekly() 必须在**每根** bar 上跑，包括
+   RSI 的预热期 —— RSI(14) 的 minperiod 实际是 15，前 14 根 bar 走的是 prenext()。
+   漏掉那 14 根会把头两个 ISO 周的周界丢掉（第一次 next() 落在第 3 周的第一根，被
+   当成"第一周"、不 append），带子整体晚 14 根 bar 才出现。更难查的是它让"带子从
+   哪根开始有值"取决于 rsi_period：改 RSI 周期会顺带把布林带的起点挪走。
+
 **别再加 ADX 过滤器**（比如"ADX < 20 才算横盘"）—— 试过，它和买入条件在结构上打架：
 能砸穿下轨、把 RSI 打到 30 以下的那个动作，本身就是一次强方向性移动，会把 ADX 顶上去。
 三年日线上实测：破下轨 27 根 bar、RSI<30 有 11 根、两者同时成立 9 根，加上 ADX<20 只剩
@@ -32,6 +38,12 @@ from typing import Dict, List, Optional, Tuple
 import backtrader as bt
 
 from .base import BaseStrategy
+
+# 图上叠的两条线的图例名。**必须是 ASCII**：邮件图由 matplotlib 画，容器里没有中文
+# 字体（见 charts/email_chart.py 的模块说明），中文会渲染成方块。中文说法另有一套
+# （signal_context 里的「周布林中轨 / 周布林下轨」），那份只进邮件正文的 HTML 表格。
+LABEL_BB_MID = "BB mid"
+LABEL_BB_LOW = "BB low"
 
 
 class BollRsiStrategy(BaseStrategy):
@@ -76,13 +88,21 @@ class BollRsiStrategy(BaseStrategy):
         self._bb_mid: Optional[float] = None
         self._bb_bot: Optional[float] = None
 
+        # 图上要叠的两条线：{ISO 日期: 值}。判信号用的是上面那两个数，这里只是把
+        # **同样的数**按日期留一份给图表层（邮件图和回测页 K 线都按日期取）。
+        # 只在带子算得出来的时候记，样本不够的那些 bar 直接不进字典 —— 缺键即"该日
+        # 无值"，图表那边据此把线断开
+        self._bands: Dict[str, Dict[str, float]] = {LABEL_BB_MID: {}, LABEL_BB_LOW: {}}
+
     def _update_weekly(self) -> None:
         """把数据源聚合到周线，并重算当周的布林带（中轨 / 下轨）
 
         必须在**每根** bar 上跑，包括有挂单、指标没攒够的那些 —— 漏掉任何一次周界，
-        后面认的"周"就全错位了。所以它在 next() 里排在挂单判断之前。
+        后面认的"周"就全错位了。所以它既在 next() 里（排在挂单判断之前），也在
+        prenext() 里。对同一根 bar 重复调用是幂等的：周界只在 week 变化时记一次。
         """
-        iso = self.datas[0].datetime.date(0).isocalendar()
+        date = self.datas[0].datetime.date(0)
+        iso = date.isocalendar()
         week = (iso[0], iso[1])
 
         if self._week is None:
@@ -98,13 +118,34 @@ class BollRsiStrategy(BaseStrategy):
             return
 
         # 已走完的 bb_period-1 周 + 当周（用当前收盘价代表），合起来正好 bb_period 个样本
-        window = list(self._week_closes)[-(self.params.bb_period - 1):] + [self.dataclose[0]]
+        window = list(self._week_closes)[-(self.params.bb_period - 1) :] + [self.dataclose[0]]
         mean = sum(window) / len(window)
         # 总体标准差（除以 n），和 backtrader 的 StdDev、各行情软件的布林带同口径
         std = sqrt(sum((close - mean) ** 2 for close in window) / len(window))
 
         self._bb_mid = mean
         self._bb_bot = mean - self.params.bb_devfactor * std
+
+        # 图上的两条线：判信号用的是上面那两个数，这里只是按日期留一份。
+        # 取整到 3 位，好让图上的线和邮件正文表格里的「周布林中轨」是同一个数
+        # （signal_context 也是 round(...,3)），不会是"表格 9.9、图上 9.8998"
+        key = date.isoformat()
+        self._bands[LABEL_BB_MID][key] = round(self._bb_mid, 3)
+        self._bands[LABEL_BB_LOW][key] = round(self._bb_bot, 3)
+
+    def prenext(self) -> None:
+        """指标预热期也推进周线状态
+
+        RSI(14) 的 minperiod 是 15，所以前 14 根 bar 走的是这里而不是 next()。
+        _update_weekly 必须在每根 bar 上跑：只在 next() 里跑的话，第一次调用落在
+        第 3 周的第一根 bar 上，那根被当成"第一周"、不 append，头两个 ISO 周的周界
+        就丢了 —— 带子晚 14 根 bar 才出现。更难查的是它让"带子什么时候出现"取决于
+        rsi_period：调 RSI 周期会顺带把布林带的起点挪走。
+
+        这里不能直接调 next()：预热期读 rsi[0] 会 IndexError（正是走 prenext 的原因）。
+        _update_weekly 只读 close，提前跑没有副作用。
+        """
+        self._update_weekly()
 
     def next(self) -> None:
         """每根 bar 走一次。指标就绪前走的是 prenext()，进不来这里 ——
@@ -150,8 +191,20 @@ class BollRsiStrategy(BaseStrategy):
     def overlay_periods(self) -> List[Tuple[str, int]]:
         """行情图上叠加的均线：这里刻意留空
 
-        charts/email_chart.py 只支持"按周期对 close 现算 rolling().mean()"这一种叠加，
-        画出来是**日线**均线；本策略判信号用的是自己聚合出来的**周线**中轨，两者不是
-        同一条线。画一条对不上的线比不画更容易误导，所以不返回任何东西。
+        email_chart 的 period 分支只能"按周期对 close 现算 rolling().mean()"，画出来是
+        **日线**均线；本策略判信号用的是自己聚合出来的**周线**中轨，两者不是同一条线。
+        周布林带改由 overlay_series() 交出策略实际用的那两个数。
         """
         return []
+
+    def overlay_series(self) -> List[Tuple[str, Dict[str, float]]]:
+        """行情图上叠的周布林带：中轨 / 下轨，按日期取值
+
+        交出去的就是 _update_weekly 里算出来、next() 里用来判信号的那两个数，图表层
+        不再自己聚合一遍 —— 周线聚合（ISO 周边界、当周用当前 bar 收盘价代表、停牌和
+        长假那些没有 bar 的周不进窗口）只有这一份实现。
+
+        整段行情都攒不够 bb_period 个周样本时返回的是两个空字典，图表那边会跳过不画
+        （而不是留两条没有线的图例）。
+        """
+        return [(label, dict(values)) for label, values in self._bands.items()]

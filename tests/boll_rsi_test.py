@@ -90,5 +90,60 @@ class WeeklyBandTest(unittest.TestCase):
         self.assertNotIn("周布林下轨", result.context)
 
 
+class OverlaySeriesTest(unittest.TestCase):
+    """交给图表的那条带子（overlay_series -> Overlay.values）
+
+    图上画的和判信号用的必须是同一份实现、同几个数，否则"看着贴着下轨"说明不了任何
+    事。所以这里断的不是"图能画出来"，而是"画出来的就是那个判据"。
+    """
+
+    def test_last_bar_matches_signal_context(self):
+        """最后一根 bar 上的带子值要和 signal_context 完全相等
+
+        两边都 round(...,3)，所以是相等而不是"接近" —— 图上给 9.9、邮件正文写
+        9.8998 这种事不该发生。
+        """
+        result = signals.detect_signal(weekly_frame(weeks=26, last_close=8.0), "BollRsi", PARAMS)
+
+        bands = {o.label: o.values for o in result.overlays}
+        self.assertEqual(list(bands), ["BB mid", "BB low"])
+        self.assertEqual(bands["BB mid"][result.bar_date], result.context["周布林中轨"])
+        self.assertEqual(bands["BB low"][result.bar_date], result.context["周布林下轨"])
+
+    def test_overlays_are_series_not_periods(self):
+        """走的是 values 那条路，不是日线均线
+
+        带子是按 ISO 周自己聚合出来的，period 分支拿 close 现算 rolling(N).mean()
+        画出来是**日线**均线，不是同一条线。图例名还必须是 ASCII：邮件图没有中文字体。
+        """
+        result = signals.detect_signal(weekly_frame(weeks=26, last_close=8.0), "BollRsi", PARAMS)
+
+        for overlay in result.overlays:
+            self.assertIsNone(overlay.period, f"{overlay.label} 不该按周期现算")
+            self.assertTrue(overlay.values, f"{overlay.label} 没有交上来任何值")
+            self.assertTrue(overlay.label.isascii(), f"图例名 {overlay.label!r} 不是 ASCII，邮件图会画成方块")
+
+    def test_band_start_does_not_depend_on_rsi_period(self):
+        """带子从哪根 bar 开始有值，与 rsi_period 无关
+
+        RSI 有预热期（period+1 根 bar 都走 prenext()），早期实现只在 next() 里推进
+        周线状态，那些 bar 的周界就丢了 —— 实测：rsi_period 从 5 改成 14，带子整体
+        晚两周出现（2024-05-27 vs 2024-05-13）。调 RSI 周期不该挪动布林带的起点。
+        """
+
+        def first_bar(rsi_period: int) -> str:
+            result = signals.detect_signal(
+                weekly_frame(weeks=26, last_close=10.0), "BollRsi", {**PARAMS, "rsi_period": rsi_period}
+            )
+            low = next(o.values for o in result.overlays if o.label == "BB low")
+            return min(low)
+
+        # 26 周 = 182 根 bar，攒够 bb_period-1=19 个走完的周之后，第 20 周的第一根
+        # （0 起第 133 根，2024-01-01 + 133 天）就该有带子了
+        self.assertEqual(first_bar(14), "2024-05-13")
+        self.assertEqual(first_bar(5), "2024-05-13")
+        self.assertEqual(first_bar(20), "2024-05-13")
+
+
 if __name__ == "__main__":
     unittest.main()

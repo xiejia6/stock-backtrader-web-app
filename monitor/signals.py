@@ -121,6 +121,17 @@ def _build_cerebro(stock_df: pd.DataFrame, strategy: str, params: Dict) -> bt.Ce
     return cerebro
 
 
+def _overlays_of(strat: BaseStrategy) -> List[Overlay]:
+    """策略要叠在行情图上的线
+
+    两条钩子各管一类（见 strategy/base.py）：先日线均线、再策略自算的序列 ——
+    charts/email_chart.py 按这个顺序给每条线分配颜色，顺序变了颜色就变。
+    """
+    overlays = [Overlay(label=label, period=period) for label, period in strat.overlay_periods()]
+    overlays.extend(Overlay(label=label, values=dict(values)) for label, values in strat.overlay_series())
+    return overlays
+
+
 def detect_signal(stock_df: pd.DataFrame, strategy: str, params: Dict) -> SignalResult:
     """跑一遍完整历史，返回最后一根 bar 上的买卖信号
 
@@ -170,7 +181,7 @@ def detect_signal(stock_df: pd.DataFrame, strategy: str, params: Dict) -> Signal
         change_pct=round((close - prev_close) / prev_close * 100, 2) if prev_close else None,
         position=int(strat.position.size),
         context={k: round(float(v), 3) for k, v in recorder.context.items()},
-        overlays=[Overlay(label=label, period=period) for label, period in strat.overlay_periods()],
+        overlays=_overlays_of(strat),
         trades=recorder.trades,
         bars=bars,
     )

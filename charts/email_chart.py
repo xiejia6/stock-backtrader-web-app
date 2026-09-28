@@ -34,7 +34,10 @@ def render_signal_chart(
     figsize: Tuple[float, float] = (9.0, 4.2),
     dpi: int = 110,
 ) -> bytes:
-    """画最近若干根 bar 的收盘价、叠加均线，并标出买卖点
+    """画最近若干根 bar 的收盘价、叠加线，并标出买卖点
+
+    叠加线有两种（见 monitor/schemas.Overlay）：按周期现算的日线均线，以及策略自己
+    算出来、按日期交上来的序列（周布林带就是这一类，见 strategy/base.overlay_series）。
 
     Args:
         stock_df (pd.DataFrame): 已规范化的行情（英文列名 + DatetimeIndex）
@@ -48,27 +51,57 @@ def render_signal_chart(
         bytes: PNG 字节流
     """
     view = stock_df.tail(bars)
-    x = list(range(len(view)))
 
     fig = Figure(figsize=figsize, dpi=dpi)
     FigureCanvasAgg(fig)
     ax = fig.add_subplot(111)
 
+    _plot_signal(ax, stock_df, view, result, title)
+
+    fig.tight_layout()
+
+    buf = BytesIO()
+    fig.savefig(buf, format="png")
+    return buf.getvalue()
+
+
+def _plot_signal(ax, stock_df: pd.DataFrame, view: pd.DataFrame, result: SignalResult, title: str) -> None:
+    """把收盘价、叠加线和买卖点画到 ax 上
+
+    抽成独立函数是为了让测试能直接查线条数据 —— 渲染成 PNG 之后就只剩像素了。
+    render_signal_chart 的行为不变。
+
+    Args:
+        ax: matplotlib 的 Axes
+        stock_df (pd.DataFrame): 完整行情。均线要按完整历史算完再截到窗口
+        view (pd.DataFrame): 窗口内的那一段（stock_df.tail(bars)）
+        result (SignalResult): detect_signal 的结果
+        title (str): 图标题，英文
+    """
+    x = list(range(len(view)))
     ax.plot(x, view["close"].to_numpy(), color=COLOR_CLOSE, linewidth=1.4, label="Close")
 
-    # 均线按完整历史算完再截尾，否则窗口最前面几根会缺值
-    for i, overlay in enumerate(result.overlays):
-        ma = stock_df["close"].rolling(overlay.period).mean().tail(bars)
-        ax.plot(
-            x,
-            ma.to_numpy(),
-            linewidth=1.1,
-            color=OVERLAY_COLORS[i % len(OVERLAY_COLORS)],
-            label=overlay.label,
-        )
-
-    # 买卖点：委托日期 -> 窗口内下标，落在窗口外的直接跳过
+    # 日期 -> 窗口内下标。买卖点和策略自算的序列都按日期取，共用这一份映射
     positions = {ts.date().isoformat(): i for i, ts in enumerate(view.index)}
+
+    for i, overlay in enumerate(result.overlays):
+        color = OVERLAY_COLORS[i % len(OVERLAY_COLORS)]
+        if overlay.values is not None:
+            # 策略自己算出来的序列（周布林带）：按日期取值，窗口里没有值的日期留
+            # NaN，matplotlib 会把那一段断开 —— 带子还没攒够样本、或那天在回测
+            # 窗口之外时就是这样
+            series = np.array([overlay.values.get(ts.date().isoformat(), np.nan) for ts in view.index])
+            if np.isnan(series).all():
+                # 整段都没值（比如监控窗口比攒够带子所需的时间还短）：画一条空线只会
+                # 在图例里留个名字，不如不画
+                continue
+            ax.plot(x, series, linewidth=1.1, color=color, label=overlay.label)
+            continue
+
+        # 均线按完整历史算完再截尾，否则窗口最前面几根会缺值
+        ma = stock_df["close"].rolling(overlay.period).mean().reindex(view.index)
+        ax.plot(x, ma.to_numpy(), linewidth=1.1, color=color, label=overlay.label)
+
     for trade in result.trades:
         idx = positions.get(trade.date)
         if idx is None:
@@ -104,11 +137,6 @@ def render_signal_chart(
     ax.grid(alpha=0.25, linewidth=0.6)
     ax.legend(loc="upper left", fontsize=8, framealpha=0.85)
     ax.margins(x=0.01)
-    fig.tight_layout()
-
-    buf = BytesIO()
-    fig.savefig(buf, format="png")
-    return buf.getvalue()
 
 
 def render_test_chart(text: str = "SMTP test") -> bytes:
