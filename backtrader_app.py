@@ -15,6 +15,7 @@ from utils.labels import (
 from utils.load import load_strategy
 from utils.logs import logger
 from utils.processing import (
+    CurveStats,
     clear_market_data,
     gen_market_data,
     run_backtrader,
@@ -38,6 +39,45 @@ def retry_button(ak_params: AkshareParams, key: str) -> None:
     留着它是防止那条路上以后真缓存进一个坏值，把人永久困在错误页上。
     """
     st.button("重试", key=key, on_click=clear_market_data, args=(ak_params,))
+
+
+def metric_cards(stats: CurveStats) -> None:
+    """净值曲线下面那排补充卡片
+
+    全部是**选中那组参数**的（和曲线、表格里那一行同源），换一组参数就跟着换。
+    百分比一律照表格的精度（METRIC_PRECISION）显示 —— 年化收益率和最大回撤和表格里
+    那一行是同一个数，位数不一样会显得像两个数；只有卡片上才有的胜率/持仓天数用一位
+    小数就够。
+
+    胜率和平均持仓天数在"一笔都没平仓"的行情上没有定义，显示成「—」（见 CurveStats）。
+    """
+    percent = f"{{:.{METRIC_PRECISION}f}}%"
+    cards = [
+        (
+            "年化收益率",
+            percent.format(stats.annual_return),
+            "按回测区间折成年化的收益率，和表格里那一行是同一个数（backtrader 的 rnorm100）",
+        ),
+        ("总收益", percent.format(stats.total_return), "整个回测区间累计赚了多少，曲线的最后一点"),
+        ("最大回撤", percent.format(stats.max_drawdown), "从净值最高点掉下来最多的一次"),
+        ("最高收益", percent.format(stats.peak_return), "曲线的最高点：这段区间里最多赚到过多少"),
+        ("交易次数", f"{stats.trade_count} 笔", "已平仓的笔数，还拿在手里的那笔不算"),
+        (
+            "平均持仓",
+            "—" if stats.avg_hold_days is None else f"{stats.avg_hold_days:.1f} 天",
+            "已平仓的每一笔，从买入那根bar到卖出那根bar的日历天数平均（不按bar数算，"
+            "周线月线也一样）",
+        ),
+        (
+            "胜率",
+            "—" if stats.win_rate is None else f"{stats.win_rate:.1f}%",
+            "赚钱的笔数占已平仓的比例，盈亏按含佣金的金额算",
+        ),
+    ]
+    # 四个 + 三个两行：一张卡片太窄读不下「平均持仓」这种标签
+    for row in (cards[:4], cards[4:]):
+        for column, (label, value, help_text) in zip(st.columns(len(row)), row):
+            column.metric(label, value, help=help_text)
 
 
 def main():
@@ -164,6 +204,7 @@ def main():
             "三角和上面 K 线图上的买卖点是同一批，买红卖绿。纵轴是**累计**收益率（相对窗口第一根 bar 的本金），"
             "不是表格里那个年化收益率 —— 同一组参数这两个数不相等。"
         )
+        metric_cards(equity.stats)
 
 
 strategy_dict = load_strategy("./config/strategy.yaml")

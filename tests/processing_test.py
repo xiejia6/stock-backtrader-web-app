@@ -1,5 +1,5 @@
 """页面侧的行为：回测指标列要能格式化、取数不重试且空表不进缓存、重试按钮真重新拉、
-「策略回测」那一块出表格和净值曲线
+「策略回测」那一块出表格、净值曲线和补充卡片
 
 不联网：用合成行情跑真实的 backtrader，断言的是"页面拿到的 par_df 能直接
 style.format"。这类问题的表现是页面整块表格渲染不出来，只有跑一遍才知道。
@@ -25,9 +25,10 @@ from streamlit.testing.v1 import AppTest
 from frames.sidebar import DEFAULT_CASH, DEFAULT_YEARS, years_ago
 from utils import processing
 from utils.data import FETCH_ATTEMPTS, MarketData, to_backtrader_df
-from utils.labels import N_METRICS, combo_label, display_name
+from utils.labels import METRIC_PRECISION, N_METRICS, combo_label, display_name
 from utils.processing import (
     LOT_SIZE,
+    _avg_hold_days,
     _cached_market_data,
     full_position_cash,
     run_backtrader,
@@ -502,6 +503,82 @@ class EquityCurveTest(unittest.TestCase):
         self.assertLess(curve["cum_return"].min(), 0, "这段行情回测下来是亏的，曲线得跟着往下走")
 
 
+class CurveStatsTest(unittest.TestCase):
+    """曲线下面那排卡片的数从哪来、和谁对得上
+
+    卡片是「选中那组参数」的补充信息，所以最要紧的是**和表格/曲线说的是同一件事**：
+    年化收益率和最大回撤取的是 run_backtrader 用的同一组分析器，应当逐位相同（不是
+    近似相同 —— 卡片写 1.895% 而表格那行写 1.894% 就是 bug）；总收益和最高收益是曲线
+    自己的两个点。"一笔没成交"时胜率/持仓天数没有定义，必须是 None（页面渲染成「—」），
+    不能是 0 —— 0% 胜率读起来像"每笔都亏"。
+    """
+
+    def setUp(self):
+        self.ma = StrategyBase(name="Ma", params={"maperiod": 15})
+
+    def test_cards_are_the_table_row_for_the_same_combo(self):
+        """年化收益率 / 最大回撤和表格里那一行**逐位相同**"""
+        df = trending_df()
+        params = make_params()
+
+        stats = run_equity_curve(df, self.ma, params).stats
+        par_df = run_backtrader(df, StrategyBase(name="Ma", params={"maperiod": [15]}), params)
+
+        self.assertEqual(par_df.loc[0, "return"], stats.annual_return, "卡片和表格的年化收益率不是同一个数")
+        self.assertEqual(par_df.loc[0, "dd"], stats.max_drawdown, "卡片和表格的最大回撤不是同一个数")
+
+    def test_curve_cards_are_the_curves_own_points(self):
+        """总收益是曲线最后一点、最高收益是曲线最高点（两者不是一回事，所以分开验）"""
+        equity = run_equity_curve(trending_df(), self.ma, make_params(full_position=True))
+        curve, stats = equity.curve, equity.stats
+
+        self.assertEqual(curve["cum_return"].iloc[-1], stats.total_return)
+        self.assertEqual(curve["cum_return"].max(), stats.peak_return)
+        self.assertNotEqual(stats.peak_return, stats.total_return, "前置条件：这段行情里最高点不该就是终点")
+
+    def test_trade_cards_come_from_the_trades(self):
+        """交易次数/胜率来自 TradeAnalyzer，平均持仓天数来自逐 bar 的持仓区间
+
+        实测（2026-09-28，200 根正弦行情 + 均线周期 15 + 详细模式那档）：5 笔平仓、4 笔
+        赚钱、已平仓的持仓区间平均 22.6 天。两个数分别来自分析器和 EquityRecorder 记的
+        持仓，5 对 5 说明"一进一出"的策略上这两条口径是一致的。
+        """
+        stats = run_equity_curve(trending_df(), self.ma, make_params()).stats
+
+        self.assertEqual(stats.trade_count, 5)
+        self.assertEqual(stats.win_rate, 80.0, "4 赚 1 亏 -> 80%")
+        self.assertEqual(stats.avg_hold_days, 22.6)
+
+    def test_no_trade_market_has_no_win_rate_or_holding(self):
+        """一笔都没成交：次数是 0，胜率和持仓天数是**没有定义**（None），不是 0
+
+        取分析器结果那条路原来会在这条行情上抛 KeyError —— TradeAnalyzer 没交易时连
+        `won` / `len` 这些组都不给（见 utils.processing._stat），所以这个用例顺带钉住
+        "不炸"。
+        """
+        stats = run_equity_curve(no_trade_df(), self.ma, make_params()).stats
+
+        self.assertEqual(stats.trade_count, 0)
+        self.assertIsNone(stats.win_rate, "没交易过不是 0% 胜率")
+        self.assertIsNone(stats.avg_hold_days, "没交易过没有持仓天数可言")
+
+    def test_average_holding_is_calendar_days_not_bars(self):
+        """平均持仓按**日历天**算：跨一个周末是 7 天，不是 1 天（周线月线更是差得远）
+
+        还拿在手里的那一段不算 —— 它没有卖点，天数只到窗口末尾（这段的头也在，所以
+        "忽略尾段"和"什么都不算"从结果上分得开）。
+        """
+        self.assertEqual(
+            _avg_hold_days(
+                ["2024-01-01", "2024-01-02", "2024-01-08", "2024-01-09", "2024-01-15"],
+                [0, 100, 100, 0, 100],
+            ),
+            7.0,
+        )
+        self.assertIsNone(_avg_hold_days(["2024-01-01", "2024-01-02"], [0, 100]), "只有一段还拿着的持仓")
+        self.assertIsNone(_avg_hold_days(["2024-01-01"], [0]), "一笔都没成交")
+
+
 class BacktestWindowTest(unittest.TestCase):
     """回测区间和行情没有重叠时，要给一句人话
 
@@ -653,6 +730,13 @@ class ResultsBlockTest(unittest.TestCase):
             params={col: int(par_df.loc[int(par_df["return"].idxmax()), col]) for col in param_cols},
         )
 
+    def cards(self) -> dict:
+        """净值曲线下面那排补充卡片：标签 -> 值
+
+        st.metric 在 AppTest 里就是 at.metric（列不影响，还是按写的顺序排）。
+        """
+        return {metric.label: metric.value for metric in self.at.metric}
+
     def curve_chart(self) -> dict:
         """净值曲线那张图真正收到的 options
 
@@ -707,6 +791,89 @@ class ResultsBlockTest(unittest.TestCase):
 
         self.assertGreater(len(equity.trades), 0, "前置条件：这一轮得真有成交，否则测不出东西")
         self.assertEqual([m["coord"][0] for m in marks], list(equity.trades["date"]), "曲线上的买卖点和委托对不上")
+
+    def test_metric_cards_describe_that_combo(self):
+        """卡片上的七个数就是选中那组的数
+
+        页面那行 wiring（metric_cards(equity.stats)）掉了不报错，只是少一排卡片；传错
+        一组 stats 也只是安静地显示别人的数 —— 都只能从画出来的东西上验。自己按页面那
+        一轮的条件再跑一遍，逐个对上（顺序也一起钉住：标签对调了同样是"显示别人的数"）。
+        """
+        stats = run_equity_curve(
+            to_backtrader_df(fake_market(None).df), self.best_of(self.page_run()), self.expected_params()
+        ).stats
+        cards = self.cards()
+        percent = f"{{:.{METRIC_PRECISION}f}}%"
+
+        self.assertIsNotNone(stats.win_rate, "前置条件：这一轮得真有平仓，否则胜率是「—」")
+        self.assertEqual(
+            list(cards),
+            ["年化收益率", "总收益", "最大回撤", "最高收益", "交易次数", "平均持仓", "胜率"],
+            "卡片的标签或顺序变了",
+        )
+        self.assertEqual(cards["年化收益率"], percent.format(stats.annual_return))
+        self.assertEqual(cards["总收益"], percent.format(stats.total_return))
+        self.assertEqual(cards["最大回撤"], percent.format(stats.max_drawdown))
+        self.assertEqual(cards["最高收益"], percent.format(stats.peak_return))
+        self.assertEqual(cards["交易次数"], f"{stats.trade_count} 笔")
+        self.assertEqual(cards["平均持仓"], f"{stats.avg_hold_days:.1f} 天")
+        self.assertEqual(cards["胜率"], f"{stats.win_rate:.1f}%")
+
+    def test_picking_another_combo_swaps_the_cards_too(self):
+        """换一组参数，卡片跟着换成那一组的（不是钉死在默认那组上）"""
+        par_df = self.page_run()
+        param_cols = list(par_df.columns[:-N_METRICS])
+        other = StrategyBase(name="Ma", params={col: int(par_df.loc[1, col]) for col in param_cols})
+        expected = run_equity_curve(
+            to_backtrader_df(fake_market(None).df), other, self.expected_params()
+        ).stats
+        before = self.cards()["年化收益率"]
+
+        self.box("净值曲线参数组").set_value(1).run()
+
+        self.assertEqual(list(self.at.exception), [])
+        self.assertNotEqual(self.cards()["年化收益率"], before, "换了参数卡片纹丝不动")
+        self.assertEqual(self.cards()["年化收益率"], f"{{:.{METRIC_PRECISION}f}}%".format(expected.annual_return))
+
+
+# 只画卡片，不跑页面：要验的是"没有定义的两个数怎么显示"，而页面上那组行情（合成正弦）
+# 一定有平仓 —— 用一个手搓的 CurveStats 直接把那条路走一遍
+_CARDS_SCRIPT = """
+import os, sys
+os.chdir({root!r})
+sys.path.insert(0, {root!r})
+import backtrader_app
+from utils.processing import CurveStats
+
+backtrader_app.metric_cards(CurveStats(0.0, 0.0, 0.0, 0.0, 0, None, None))
+""".format(
+    root=_ROOT
+)
+
+
+class MetricCardsRenderTest(unittest.TestCase):
+    """卡片上「没有定义」的两个数显示成「—」，不是 0
+
+    胜率 0.0% 和"一笔都没平仓"读起来是两回事（前者像"每笔都亏"），所以数据层给的是
+    None（见 CurveStats），渲染层必须把它变成「—」而不是拿 None 去 format —— 后者会
+    直接抛 TypeError，页面整块挂掉。这条行情页面上碰不到（合成行情一定有成交）。
+    """
+
+    def setUp(self):
+        self._cwd = os.getcwd()
+
+    def tearDown(self):
+        os.chdir(self._cwd)
+
+    def test_undefined_cards_show_a_dash(self):
+        at = AppTest.from_string(_CARDS_SCRIPT)
+        at.run()
+
+        self.assertEqual(list(at.exception), [], "画卡片的时候抛异常了")
+        cards = {metric.label: metric.value for metric in at.metric}
+        self.assertEqual(cards["平均持仓"], "—")
+        self.assertEqual(cards["胜率"], "—")
+        self.assertEqual(cards["交易次数"], "0 笔")
 
 
 class KlinePlacementTest(unittest.TestCase):

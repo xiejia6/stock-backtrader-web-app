@@ -1,5 +1,5 @@
 import logging
-from typing import Dict, List, NamedTuple
+from typing import Dict, List, NamedTuple, Optional, Tuple
 
 import backtrader as bt
 import backtrader.analyzers as btanalyzers
@@ -291,12 +291,32 @@ def run_backtrader(stock_df: pd.DataFrame, strategy: StrategyBase, bt_params: Ba
     return par_df
 
 
+class CurveStats(NamedTuple):
+    """选中那组参数的补充指标（页面曲线下面那排卡片）
+
+    和 curve / trades 来自**同一次**回测。年化收益率、最大回撤走的是和 run_backtrader
+    同一批分析器（Returns 的 rnorm100 / DrawDown 的 max.drawdown），所以和表格里那一
+    行**逐位相同** —— 卡片和表格说的是同一个数，对不上就是 bug，测试里钉住了。
+
+    "一笔没成交"的行情上胜率和平均持仓天数**没有定义**（没有已平仓的交易可算），给的是
+    None 而不是 0.0：0% 胜率像是"每笔都亏"，"没交易过"是另一回事。页面渲染成「—」。
+    """
+
+    annual_return: float  # % 年化收益率（backtrader Returns 的 rnorm100）
+    total_return: float  # % 累计收益率（曲线的最后一点）
+    max_drawdown: float  # % 最大回撤（DrawDown 分析器）
+    peak_return: float  # % 曲线最高点：这段区间里最多赚到过多少
+    trade_count: int  # 已平仓的笔数（TradeAnalyzer 的 total.closed）
+    avg_hold_days: Optional[float]  # 平均持仓日历天；没有已平仓交易时是 None
+    win_rate: Optional[float]  # % 胜率；没有已平仓交易时是 None
+
+
 class EquityResult(NamedTuple):
     """单组参数那一趟回测的采样结果
 
-    三样东西来自**同一次**回测：净值曲线、策略自算的叠加线、买卖点。分开跑两次的话
-    _build_cerebro 里"本金兜底和下单方式只有一份实现"这个前提就断了 —— 同一条曲线和
-    同一张 K 线可能说的不是一回事。
+    四样东西来自**同一次**回测：净值曲线、策略自算的叠加线、买卖点、补充指标。分开跑
+    两次的话 _build_cerebro 里"本金兜底和下单方式只有一份实现"这个前提就断了 ——
+    同一条曲线和同一张 K 线可能说的不是一回事。
     """
 
     curve: pd.DataFrame
@@ -305,6 +325,7 @@ class EquityResult(NamedTuple):
     overlays: Dict[str, Dict[str, float]]
     # date / action / price 三列，按时间序。空行情或一笔没成交时是空表
     trades: pd.DataFrame
+    stats: CurveStats
 
 
 def _trades_of(broker: bt.BrokerBase) -> pd.DataFrame:
@@ -331,32 +352,103 @@ def _trades_of(broker: bt.BrokerBase) -> pd.DataFrame:
 
 
 class EquityRecorder(bt.Analyzer):
-    """每根 bar 记一次账户净值
+    """每根 bar 记一次账户状态：净值 + 持仓股数
 
     backtrader 自己不存净值序列（stdstats=False 之后连 Broker observer 都没有），
-    "收益率随时间怎么走"只能自己记。
+    "收益率随时间怎么走"只能自己记。持仓是顺带的 —— 平均持仓天数要按"进出场区间"算，
+    而区间只能从每根 bar 的持仓状态推。
 
     只实现 next() 就够：Analyzer 的 prenext / nextstart 默认就是转调 next()
     （backtrader/analyzer.py:223-235），所以窗口里第一根 bar 也在内 —— 策略的热身期
     （minperiod）里它一笔都不会成交，那几根画出来就是平的 0%。
+
+    持仓取的是 next() 时刻的：市价单在建单的**下一根 bar 开盘**成交，而 broker 每轮
+    开头先派发一次（Cerebro._runnext 里的 _brokernotify），所以这里读到的持仓已经包含
+    了这根 bar 开盘的成交。
     """
 
     def start(self):
         self.dates: List[str] = []
         self.values: List[float] = []
+        self.sizes: List[int] = []
 
     def next(self):
         self.dates.append(self.strategy.data.datetime.date(0).isoformat())
         # 收盘时刻的净值：这根 bar 走完之后账户值多少钱
         self.values.append(float(self.strategy.broker.getvalue()))
+        self.sizes.append(int(self.strategy.position.size))
+
+
+def _stat(analysis: dict, *path: str, default: float = 0.0):
+    """从 AutoOrderedDict 里按路径取值，取不到就用 default
+
+    "一笔没成交"的分析器结果**不是**各项填 0，而是**整个键都不给**：TradeAnalyzer 在
+    没交易的行情上就长 `{'total': {'total': 0}}`，`won` / `len` 这些组连出现都不出现，
+    连 `total.closed` 都没有。而 AutoOrderedDict 的 __missing__ 是直接
+    raise KeyError（backtrader/utils/autodict.py:94），`ta.total.closed` 会当场抛 ——
+    所以只能 .get 着往下走，不能想当然地当普通字典访问（普通字典反而是 KeyError 更早）。
+    """
+    node = analysis
+    for key in path:
+        if not hasattr(node, "get"):
+            return default
+        node = node.get(key)
+        if node is None:
+            return default
+    return node
+
+
+def _avg_hold_days(dates: List[str], sizes: List[int]) -> Optional[float]:
+    """平均持仓日历天：进了又出了的那些区间，从买入那根 bar 到卖出那根 bar 的天数平均
+
+    最后一段如果还拿着就不算 —— 它没有卖点，天数只到窗口末尾，和"已平仓的交易"不是
+    一回事（交易次数取的是 TradeAnalyzer 的 closed，两者在"一进一出"的策略上对得上，
+    测试里把这两个数一起钉住了）。一笔都没平仓时返回 None，页面渲染成「—」。
+    """
+    spans: List[Tuple[str, str]] = []
+    entry = None
+    for date, size in zip(dates, sizes):
+        if size and entry is None:
+            entry = date
+        elif not size and entry is not None:
+            spans.append((entry, date))
+            entry = None
+    if not spans:
+        return None
+    return sum((pd.Timestamp(out) - pd.Timestamp(in_)).days for in_, out in spans) / len(spans)
+
+
+def _stats_of(strat: bt.Strategy, recorder: EquityRecorder, curve: pd.DataFrame) -> CurveStats:
+    """把这趟回测的分析器结果收成卡片上的七个数（见 CurveStats）
+
+    Args:
+        strat (bt.Strategy): cerebro.run() 返回的策略实例，分析器都挂在它身上
+        recorder (EquityRecorder): 逐 bar 的净值与持仓（平均持仓天数要用）
+        curve (pd.DataFrame): 上面那张曲线的 DataFrame。空行情时是空表，那时没有曲线
+            可算，总收益和最高收益给 0（理论上到不了，见 run_equity_curve）
+    """
+    ta = strat.analyzers.trades.get_analysis()
+    closed = int(_stat(ta, "total", "closed"))
+    cum = curve["cum_return"]
+
+    return CurveStats(
+        annual_return=metric_of(strat.analyzers.returns.get_analysis().get("rnorm100")),
+        total_return=metric_of(cum.iloc[-1]) if not cum.empty else 0.0,
+        max_drawdown=metric_of(_stat(strat.analyzers.drawdown.get_analysis(), "max", "drawdown")),
+        peak_return=metric_of(cum.max()) if not cum.empty else 0.0,
+        trade_count=closed,
+        avg_hold_days=_avg_hold_days(recorder.dates, recorder.sizes),
+        # 一笔都没平仓时没有胜率可算，给 None 让页面渲染成「—」（不是 0%，见 CurveStats）
+        win_rate=(int(_stat(ta, "won", "total")) / closed * 100) if closed else None,
+    )
 
 
 @st.cache_data(hash_funcs={StrategyBase: model_hash_func, BacktraderParams: model_hash_func})
 def run_equity_curve(stock_df: pd.DataFrame, strategy: StrategyBase, bt_params: BacktraderParams) -> EquityResult:
-    """跑单组参数，返回逐 bar 的净值曲线 + 策略自算的叠加线 + 买卖点
+    """跑单组参数，返回逐 bar 的净值曲线 + 策略自算的叠加线 + 买卖点 + 补充指标
 
-    页面上「收益率随时间」那张图和 K 线图上叠的带子都从这一次回测里取。**不是**从
-    run_backtrader 的结果里取的：那边走 optstrategy 扫参数网格，只把最后的总指标
+    页面上「收益率随时间」那张图、K 线图上叠的带子、曲线下面那排卡片都从这一次回测里
+    取。**不是**从 run_backtrader 的结果里取的：那边走 optstrategy 扫参数网格，只把最后的总指标
     带回来，逐 bar 的净值在 cerebro.run() 返回时就没了；要让网格里每组都记一条，又得
     多存 20 倍的数据。这里为**一组**参数再跑一遍，几十毫秒，和网格那次一起被缓存住。
 
@@ -379,6 +471,12 @@ def run_equity_curve(stock_df: pd.DataFrame, strategy: StrategyBase, bt_params: 
     cerebro = _build_cerebro(stock_df, bt_params)
     cerebro.addstrategy(_strategy_class(strategy.name), **strategy.params)
     cerebro.addanalyzer(EquityRecorder, _name="equity")
+    # 卡片上的年化收益率和最大回撤必须和表格里那一行**逐位相同**，所以这两个数用的
+    # 是 run_backtrader 的同一批分析器（Returns 的 rnorm100 / DrawDown 的 max.drawdown），
+    # **不是**自己从曲线上反算（反算出来是累计口径，和表格对不上）
+    cerebro.addanalyzer(btanalyzers.Returns, _name="returns")
+    cerebro.addanalyzer(btanalyzers.DrawDown, _name="drawdown")
+    cerebro.addanalyzer(btanalyzers.TradeAnalyzer, _name="trades")
     strat = cerebro.run(maxcpus=1)[0]
 
     recorder: EquityRecorder = strat.analyzers.equity
@@ -392,7 +490,7 @@ def run_equity_curve(stock_df: pd.DataFrame, strategy: StrategyBase, bt_params: 
         # _build_cerebro 已经挡掉了"区间里一根 bar 都没有"，这里只是不让下面的
         # value.iloc[0] 在别的调用姿势下抛
         empty = pd.DataFrame({"value": [], "cum_return": []}, index=pd.DatetimeIndex([]))
-        return EquityResult(curve=empty, overlays=overlays, trades=trades)
+        return EquityResult(curve=empty, overlays=overlays, trades=trades, stats=_stats_of(strat, recorder, empty))
     # 收益率相对**第一根 bar 的净值**算（也就是期初本金），第一点恒为 0
     curve = pd.DataFrame({"value": value, "cum_return": (value / value.iloc[0] - 1) * 100})
-    return EquityResult(curve=curve, overlays=overlays, trades=trades)
+    return EquityResult(curve=curve, overlays=overlays, trades=trades, stats=_stats_of(strat, recorder, curve))
