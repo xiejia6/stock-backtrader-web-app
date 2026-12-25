@@ -11,6 +11,7 @@ from streamlit_echarts import st_pyecharts
 
 from charts import draw_equity_curve
 from frames import akshare_selector_ui, backtrader_selector_ui
+from frames.strategy_examples import TEMPLATE
 from strategy import catalog as library
 from strategy.runtime import model_for, request, trial
 from utils.data import to_backtrader_df
@@ -19,21 +20,6 @@ from utils.processing import gen_market_data, run_equity_curve
 
 st.set_page_config(page_title="策略管理", page_icon="📚", layout="wide")
 state = st.session_state
-TEMPLATE = """class Strategy(BaseStrategy):
-    params = (("period", 15),)
-
-    def __init__(self):
-        self.order = None
-        self.ma = bt.ind.SMA(self.data.close, period=self.p.period)
-
-    def next(self):
-        if self.order:
-            return
-        if not self.position and self.data.close[0] > self.ma[0]:
-            self.order = self.buy()
-        elif self.position and self.data.close[0] < self.ma[0]:
-            self.order = self.close()
-"""
 
 
 def finish(message=""):
@@ -225,8 +211,9 @@ def editor(context, ak, bt):
     ).strip()
     definition.title = right.text_input("策略名称", definition.title, key=key + "title").strip()
     definition.description = st.text_input("策略描述", definition.description, key=key + "desc")
-    st.caption(
-        "定义 Strategy(BaseStrategy) 和 next(self)。已提供 bt.ind、bt.indicators、deque、sqrt。仅支持整数参数，不支持 import。"
+    st.markdown(
+        "必写 `class Strategy(BaseStrategy)` 和 `next(self)`。"
+        " [打开策略编制指南 ↗](./策略编制指南)　查接口、指标和完整示例"
     )
     action = code_action(context)
     parameters(definition, key)

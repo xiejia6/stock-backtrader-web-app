@@ -1,26 +1,21 @@
 """只能通过 runtime.request 启动。stdin/stdout 用 JSON，主进程不反序列化脚本对象。"""
 
 import ast
-import builtins
 import json
 import keyword
 import sys
-from collections import deque
-from math import sqrt
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Dict, List, Optional, Tuple
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import backtrader as bt
 import pandas as pd
 
 from strategy.base import BaseStrategy
 from strategy.catalog import BUILTINS
 from strategy.limits import restrict
 from strategy.runtime import execute, sample
+from strategy.script_api import script_namespace
 from utils.labels import METRIC_LABELS
 from utils.schemas import BacktraderParams
 
@@ -51,22 +46,7 @@ def compile_strategy(source):
                 or (key == "open" and isinstance(node, ast.Name))
             ):
                 raise Invalid(f"第 {node.lineno} 行使用了受限名称")
-    names = "__build_class__ abs all any bool dict enumerate float int isinstance len list max min range round set sorted str sum super tuple zip ValueError"
-    indicators = SimpleNamespace(
-        **{k: v for k, v in vars(bt.indicators).items() if isinstance(v, type) and issubclass(v, bt.Indicator)}
-    )
-    env = dict(
-        __builtins__={k: getattr(builtins, k) for k in names.split()},
-        __name__=__name__,
-        bt=SimpleNamespace(ind=indicators, indicators=indicators, Order=bt.Order, And=bt.And, Or=bt.Or, If=bt.If),
-        BaseStrategy=BaseStrategy,
-        deque=deque,
-        sqrt=sqrt,
-        Dict=Dict,
-        List=List,
-        Optional=Optional,
-        Tuple=Tuple,
-    )
+    env = script_namespace(__name__)
     exec(compile(tree, "<strategy>", "exec"), env)
     cls = env["Strategy"]
     if not isinstance(cls, type) or not issubclass(cls, BaseStrategy):
