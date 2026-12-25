@@ -12,13 +12,15 @@ from streamlit_echarts import st_pyecharts
 from charts import draw_equity_curve
 from frames import akshare_selector_ui, backtrader_selector_ui
 from frames.strategy_examples import TEMPLATE
+from frames.strategy_guide import download_guide, render_guide
 from strategy import catalog as library
 from strategy.runtime import model_for, request, trial
 from utils.data import to_backtrader_df
 from utils.labels import display_name
 from utils.processing import gen_market_data, run_equity_curve
 
-st.set_page_config(page_title="策略管理", page_icon="📚", layout="wide")
+show_guide = st.query_params.get("view") == "guide"
+st.set_page_config(page_title="策略编制指南" if show_guide else "策略管理", page_icon="📚", layout="wide")
 state = st.session_state
 
 
@@ -211,10 +213,11 @@ def editor(context, ak, bt):
     ).strip()
     definition.title = right.text_input("策略名称", definition.title, key=key + "title").strip()
     definition.description = st.text_input("策略描述", definition.description, key=key + "desc")
-    st.markdown(
-        "必写 `class Strategy(BaseStrategy)` 和 `next(self)`。"
-        " [打开策略编制指南 ↗](./策略编制指南)　查接口、指标和完整示例"
-    )
+    guide, download = st.columns([1, 3], vertical_alignment="center")
+    with guide:
+        st.markdown("[策略编制指南 ↗](./策略管理?view=guide)")
+    with download:
+        download_guide()
     action = code_action(context)
     parameters(definition, key)
     if action == "check":
@@ -245,6 +248,10 @@ def editor(context, ak, bt):
             library.save(code, definition, context["revision"], publish=True)
         finish(f"{code} 发布成功，已有监控仍使用绑定版本")
 
+
+if show_guide:
+    render_guide()
+    st.stop()
 
 st.title("策略管理")
 if authenticate():

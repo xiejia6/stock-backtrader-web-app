@@ -7,11 +7,12 @@ from unittest.mock import patch
 from streamlit.testing.v1 import AppTest
 
 from frames.strategy_examples import CROSS, FIXED, TEMPLATE
+from frames.strategy_guide import guide_markdown, sections
 from strategy.catalog import Definition
 from strategy.runtime import model_for, request, run, sample
 from strategy.script_api import script_namespace
 
-GUIDE = Path(__file__).resolve().parents[1] / "pages/3_策略编制指南.py"
+MANAGEMENT = Path(__file__).resolve().parents[1] / "pages/2_策略管理.py"
 
 
 class GuideTest(unittest.TestCase):
@@ -19,7 +20,11 @@ class GuideTest(unittest.TestCase):
         with patch.dict("os.environ", STRATEGY_ADMIN_TOKEN=""), patch(
             "monitor.store.connect", side_effect=AssertionError
         ):
-            page = AppTest.from_file(str(GUIDE), default_timeout=10).run()
+            page = AppTest.from_file(str(MANAGEMENT), default_timeout=10)
+            page.query_params["view"] = "guide"
+            page.run()
+            self.assertFalse(page.text_input)
+            self.assertEqual(len(page.get("download_button")), 1)
             self.assertFalse(page.exception)
             self.assertEqual(len(page.tabs), 6)
             self.assertEqual(
@@ -33,6 +38,19 @@ class GuideTest(unittest.TestCase):
             self.assertIn("period_me1=12", content)
             self.assertIn("macd、signal", content)
             self.assertIn("overlay_series(self)", content)
+
+    def test_download_covers_all_sections_examples_and_indicators(self):
+        text = guide_markdown()
+        self.assertTrue(text.startswith("# 策略编制指南"))
+        for title, body in sections().items():
+            self.assertIn(f"## {title}\n\n{body}", text)
+        for source in [TEMPLATE, CROSS, FIXED]:
+            self.assertIn(f"```python\n{source.strip()}\n```", text)
+        table = text.split("## 附录 · 全部指标")[1]
+        for name in vars(script_namespace()["bt"].ind):
+            self.assertIn(f"| `{name}` |", table)
+        self.assertIn("period_me1=12", table)
+        self.assertIn("macd, signal", table)
 
     def test_copyable_strategies(self):
         for source, defaults in [(TEMPLATE, {"period": 15}), (CROSS, {"fast": 5, "slow": 20}), (FIXED, {})]:
