@@ -14,7 +14,6 @@ services:
     environment:
       TZ: Asia/Shanghai
       # 监控库放在挂载卷里，容器重建不丢任务配置
-      STRATEGY_ADMIN_TOKEN: "${STRATEGY_ADMIN_TOKEN:-}"
       MONITOR_DB: /app/data/monitor.db
       # SMTP 密码走环境变量注入，就不必落到 SQLite 里。
       # 用法：在同目录建 .env 文件写 SMTP_PASSWORD=xxx，或在 shell 里 export。

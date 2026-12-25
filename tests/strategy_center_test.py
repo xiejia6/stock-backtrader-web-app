@@ -85,13 +85,14 @@ class CatalogTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 definition.validate_grid()
 
-    def test_management_disabled_by_default(self):
-        with patch.dict("os.environ", STRATEGY_ADMIN_TOKEN=""):
-            page = AppTest.from_file(str(ROOT / "pages/2_策略管理.py")).run()
-            self.assertFalse(page.exception)
-            self.assertFalse(page.button)
-            self.assertFalse(page.text_input)
-            self.assertFalse(self.db.exists())
+    def test_management_opens_directly(self):
+        page = AppTest.from_file(str(ROOT / "pages/2_策略管理.py"), default_timeout=20).run()
+        self.assertFalse(page.exception)
+        self.assertFalse(page.text_input)
+        self.assertFalse(page.sidebar.button)
+        page.button(key="edit_Ma").click().run()
+        self.assertFalse(page.exception)
+        self.assertEqual(next(x.value for x in page.text_input if x.label == "策略名称"), "单均线")
 
     def test_disabled_strategies_hidden_but_pinned_tasks_still_run(self):
         for code in lib.seeds():
@@ -100,20 +101,12 @@ class CatalogTests(unittest.TestCase):
         frame, _ = runtime.sample()
         self.assertEqual(signals.detect_signal(frame, "Ma", {"maperiod": 15}, 1).bars, len(frame))
 
-    def test_admin_page(self):
-        with patch.dict("os.environ", STRATEGY_ADMIN_TOKEN="local-test-only"):
-            page = AppTest.from_file(str(ROOT / "pages/2_策略管理.py"), default_timeout=20).run()
-            self.assertFalse(page.exception)
-            self.assertEqual(len(page.button), 1)
-            page.text_input[0].set_value("wrong")
-            page.button[0].click().run()
-            self.assertTrue(page.error)
-            page.text_input[0].set_value("local-test-only")
-            page.button[0].click().run()
-            self.assertFalse(page.exception)
-            page.button(key="copy_Ma").click().run()
-            self.assertFalse(page.exception)
-            self.assertEqual(next(x.value for x in page.text_input if x.label == "策略名称"), "单均线 副本")
+    def test_management_can_copy_strategy(self):
+        page = AppTest.from_file(str(ROOT / "pages/2_策略管理.py"), default_timeout=20).run()
+        self.assertFalse(page.exception)
+        page.button(key="copy_Ma").click().run()
+        self.assertFalse(page.exception)
+        self.assertEqual(next(x.value for x in page.text_input if x.label == "策略名称"), "单均线 副本")
 
     def test_monitor_page_keeps_old_version_until_explicit_switch(self):
         job_id = store.save_job(JobConfig(name="old", symbol="600519", strategy="Ma", params={"maperiod": 17}))

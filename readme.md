@@ -144,24 +144,21 @@ python -m unittest tests.ma_test tests.macross_test tests.boll_rsi_test
 默认是 `data/monitor.db`，Compose 已挂载 `data/`。升级前备份原库。
 首次连接会导入 Ma、MaCross、BollRsi 的代码和参数为 V1，已有任务绑定 V1。之后改策略无需重启或打包。
 
-### 开启编辑
+### 启动与访问
 
-只向受信管理员提供 `STRATEGY_ADMIN_TOKEN`，未设置时关闭编辑。Compose 从环境或本地
-`.env` 读取该变量，请使用长随机口令，不要提交口令文件。应用仅对策略管理页校验口令，
-回测和定时监控仍沿用原访问方式。请部署在受控网络，远程访问使用 HTTPS。
+打开侧栏「策略管理」即可查看、编辑和发布脚本，无需单独登录。能访问此服务的用户都能执行这些操作。
+部署到虚拟机时，请将服务端口的访问范围限定为可信用户。
 
-Windows 本地运行时，在项目根目录的 PowerShell 执行以下命令，输入口令后启动。
+Windows 本地预览时，在项目根目录的 PowerShell 中执行以下命令。
 
 ```powershell
 python -m pip install -r requirements.txt
-$secret = Read-Host "策略管理员口令" -AsSecureString
-$env:STRATEGY_ADMIN_TOKEN = [System.Net.NetworkCredential]::new("", $secret).Password
-try { python serve.py } finally { Remove-Item Env:STRATEGY_ADMIN_TOKEN }
+$env:STREAMLIT_ADDRESS = "127.0.0.1"
+python serve.py
 ```
 
-打开侧栏「策略管理」，用同一口令进入，能看到三条 V1 即成功。若提示未开启，检查是否从设置变量的
-同一终端启动。若编辑器或试跑报错，检查当前 Python 环境依赖和进程保护支持。排查时只提供
-Python 版本、系统类型和脱敏错误提示，不要发送口令、环境变量列表或数据库。
+打开 http://127.0.0.1:8501 并选择「策略管理」。首次启动时能直接看到三条 V1 策略即成功。
+若编辑器或试跑报错，检查当前 Python 环境依赖和进程保护支持。排查时只提供 Python 版本、系统类型和脱敏错误提示。
 
 ### 使用流程
 

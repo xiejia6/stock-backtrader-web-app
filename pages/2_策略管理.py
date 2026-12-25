@@ -1,7 +1,5 @@
-"""受信管理员的在线策略编辑器。所有可执行校验均在 worker 内完成。"""
+"""在线策略编辑器。所有可执行校验均在 worker 内完成。"""
 
-import hmac
-import os
 from uuid import uuid4
 
 import pandas as pd
@@ -28,26 +26,6 @@ def finish(message=""):
     state.pop("editing_strategy", None)
     state["strategy_message"] = message
     st.rerun()
-
-
-def authenticate():
-    secret = os.getenv("STRATEGY_ADMIN_TOKEN", "")
-    if not secret:
-        st.info("尚未开启策略编辑。请为服务设置 STRATEGY_ADMIN_TOKEN 后重启，已有回测和监控可照常运行。")
-        return False
-    if state.get("strategy_admin"):
-        if st.sidebar.button("退出策略管理"):
-            state.pop("strategy_admin")
-            finish()
-        return True
-    with st.form("strategy_login", clear_on_submit=True):
-        token = st.text_input("管理员口令", type="password")
-        if st.form_submit_button("进入策略管理", type="primary"):
-            if hmac.compare_digest(token.encode(), secret.encode()):
-                state["strategy_admin"] = True
-                st.rerun()
-            st.error("口令错误")
-    return False
 
 
 def begin(code="", row=None, copy=False):
@@ -254,15 +232,14 @@ if show_guide:
     st.stop()
 
 st.title("策略管理")
-if authenticate():
-    if message := state.pop("strategy_message", None):
-        st.success(message)
-    try:
-        if "editing_strategy" in state:
-            ak = akshare_selector_ui()
-            bt = backtrader_selector_ui()
-            editor(state["editing_strategy"], ak, bt)
-        else:
-            render_list()
-    except ValueError as exc:
-        st.error(str(exc))
+if message := state.pop("strategy_message", None):
+    st.success(message)
+try:
+    if "editing_strategy" in state:
+        ak = akshare_selector_ui()
+        bt = backtrader_selector_ui()
+        editor(state["editing_strategy"], ak, bt)
+    else:
+        render_list()
+except ValueError as exc:
+    st.error(str(exc))

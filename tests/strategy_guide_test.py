@@ -17,9 +17,7 @@ MANAGEMENT = Path(__file__).resolve().parents[1] / "pages/2_策略管理.py"
 
 class GuideTest(unittest.TestCase):
     def test_public_reference_matches_worker(self):
-        with patch.dict("os.environ", STRATEGY_ADMIN_TOKEN=""), patch(
-            "monitor.store.connect", side_effect=AssertionError
-        ):
+        with patch("monitor.store.connect", side_effect=AssertionError):
             page = AppTest.from_file(str(MANAGEMENT), default_timeout=10)
             page.query_params["view"] = "guide"
             page.run()

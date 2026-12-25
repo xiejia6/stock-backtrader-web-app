@@ -1,4 +1,4 @@
-"""在线脚本接口参考。只读取公开的接口定义，无需管理员权限或行情数据。"""
+"""在线脚本接口参考。只读取公开的接口定义，无需行情数据。"""
 
 from functools import lru_cache
 
@@ -226,7 +226,7 @@ def indicator_picker():
 
 @lru_cache(maxsize=1)
 def guide_markdown():
-    """导出所有章节和指标，内容与当前搜索选项、策略草稿、登录状态无关。"""
+    """导出所有章节和指标，内容与当前搜索选项和策略草稿无关。"""
     blocks = [f"# {TITLE}", INTRO]
     for title, content in sections().items():
         blocks.extend([f"## {title}", content])
