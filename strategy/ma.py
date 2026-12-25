@@ -14,15 +14,8 @@ from .base import BaseStrategy
 class MaStrategy(BaseStrategy):
     """Ma strategy"""
 
-    # 策略标识，同时是三个地方的键：config/strategy.yaml 的参数区间、
-    # utils/labels.py 的 STRATEGY_LABELS 中文名、定时监控的 STRATEGIES 字典。
-    # 类名必须是 f"{_name}Strategy" —— utils/processing.py 是按这个约定
-    # getattr(__import__("strategy"), ...) 取类的。新增策略见 strategy/template.py
     _name = "Ma"
 
-    # 策略参数。backtrader 会把子类与父类的 params 合并（metabase.MetaParams._derive），
-    # 所以 printlog 其实是从 BaseStrategy 继承来的，这里重复声明只是为了让
-    # pages/1_Monitor.py 的参数表单一眼看到全部参数，删掉不影响运行
     params = (
         ("maperiod", 15),
         ("printlog", False),

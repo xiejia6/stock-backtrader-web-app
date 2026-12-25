@@ -53,4 +53,6 @@ class StrategyBase(BaseModel):
     """策略基础模型"""
 
     name: str
+    version: int = 1
+    source: str | None = None
     params: Dict[str, Any]

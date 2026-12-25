@@ -27,7 +27,7 @@ RUN set -eux; \
         if [ -f "$f" ]; then sed -i "s|deb.debian.org|${APT_MIRROR}|g" "$f"; fi; \
     done; \
     apt-get update; \
-    apt-get install -y --no-install-recommends tzdata; \
+    apt-get install -y --no-install-recommends tzdata libseccomp2; \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

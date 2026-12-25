@@ -8,7 +8,6 @@ import streamlit as st
 
 from .data import PAGE_ATTEMPTS, MarketData, fetch_market_data
 from .feeds import FastPandasData
-from .logs import logger
 from .schemas import AkshareParams, BacktraderParams, StrategyBase
 
 logging.getLogger("streamlit.runtime.scriptrunner_utils").setLevel(logging.ERROR)
@@ -161,28 +160,6 @@ class FullPositionSizer(bt.Sizer):
         return int(cash * self.p.headroom / price / LOT_SIZE) * LOT_SIZE
 
 
-def _strategy_class(name: str):
-    """按名字取策略类（"Ma" -> strategy.MaStrategy）
-
-    动态导入是历史写法（策略名来自 config/strategy.yaml），原样保留；抽成函数是为了
-    让 run_backtrader 和 run_equity_curve 对同一个坏名字报同一个错。
-
-    Args:
-        name (str): 策略名，不带 Strategy 后缀
-
-    Returns:
-        type: 策略类
-
-    Raises:
-        ValueError: 名字对应的类不存在
-    """
-    try:
-        return getattr(__import__("strategy"), f"{name}Strategy")
-    except (ImportError, AttributeError) as e:
-        logger.error(f"策略导入失败: {e}")
-        raise ValueError(f"无法找到策略: {name}Strategy")
-
-
 def _build_cerebro(stock_df: pd.DataFrame, bt_params: BacktraderParams) -> bt.Cerebro:
     """建一个已经配好数据、本金、佣金和下单方式的 cerebro
 
@@ -248,6 +225,12 @@ def run_backtrader(stock_df: pd.DataFrame, strategy: StrategyBase, bt_params: Ba
     Returns:
         pd.DataFrame: 回测结果
     """
+    from strategy.runtime import run
+
+    return run("grid", stock_df, strategy, bt_params)
+
+
+def compute_grid(stock_df, strategy, bt_params, strategy_class):
     cerebro = _build_cerebro(stock_df, bt_params)
 
     # 添加分析器
@@ -255,15 +238,15 @@ def run_backtrader(stock_df: pd.DataFrame, strategy: StrategyBase, bt_params: Ba
     cerebro.addanalyzer(btanalyzers.DrawDown, _name="drawdown")
     cerebro.addanalyzer(btanalyzers.Returns, _name="returns")
 
-    # 策略参数是网格（config/strategy.yaml 里的 min/max/step 拼出来的 range），
+    # 策略参数是网格（策略版本里的 min/max/step 拼出来的 range），
     # 每组各跑一遍
-    cerebro.optstrategy(_strategy_class(strategy.name), **strategy.params)
+    cerebro.optstrategy(strategy_class, **strategy.params)
 
     # 运行回测
     # maxcpus=1 强制走单进程分支：optstrategy 会把 itertools.product 迭代器存进
     # cerebro.strats，而 maxcpus 默认为 None 时会 Pool(None) 吃满所有核心，
     # Windows 只有 spawn，pickle 整个 Cerebro 时会抛
-    # "cannot pickle 'itertools.product' object"。参数组合最多 22 组，单进程足够。
+    # "cannot pickle 'itertools.product' object"。
     back = cerebro.run(maxcpus=1)
 
     # 处理回测结果
@@ -468,8 +451,14 @@ def run_equity_curve(stock_df: pd.DataFrame, strategy: StrategyBase, bt_params: 
         EquityResult: 见它的字段说明。注意 overlays / trades 只覆盖**回测区间**，
             而 K 线画的是取数区间，两者可以不一样
     """
+    from strategy.runtime import run
+
+    return run("equity", stock_df, strategy, bt_params)
+
+
+def compute_equity(stock_df, strategy, bt_params, strategy_class):
     cerebro = _build_cerebro(stock_df, bt_params)
-    cerebro.addstrategy(_strategy_class(strategy.name), **strategy.params)
+    cerebro.addstrategy(strategy_class, **strategy.params)
     cerebro.addanalyzer(EquityRecorder, _name="equity")
     # 卡片上的年化收益率和最大回撤必须和表格里那一行**逐位相同**，所以这两个数用的
     # 是 run_backtrader 的同一批分析器（Returns 的 rnorm100 / DrawDown 的 max.drawdown），

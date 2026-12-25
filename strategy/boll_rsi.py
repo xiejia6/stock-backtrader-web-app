@@ -49,8 +49,6 @@ LABEL_BB_LOW = "BB low"
 class BollRsiStrategy(BaseStrategy):
     """BollRsi strategy - 周布林带抄底"""
 
-    # 策略标识，同时是 config/strategy.yaml、utils/labels.py 的 STRATEGY_LABELS、
-    # 以及页面/监控两处 STRATEGIES 字典的键，类名必须是 f"{_name}Strategy"
     _name = "BollRsi"
 
     # 参数全部是整数：pages/1_Monitor.py 的参数表单一律 int(st.number_input(...))，

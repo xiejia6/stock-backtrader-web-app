@@ -9,24 +9,15 @@
 后续 bar 不会再发买入，只有状态翻转才会产生新动作。
 """
 
-from typing import Dict, List, Type
+from typing import Dict, List
 
 import backtrader as bt
 import pandas as pd
 
-from strategy import BollRsiStrategy, MaCrossStrategy, MaStrategy
 from strategy.base import BaseStrategy
 from utils.feeds import FastPandasData
 
 from .schemas import Overlay, SignalResult, TradePoint
-
-# 页面侧 pages/1_Monitor.py 还存了一份同样的字典，两边都得加，
-# 漏一个就是"页面上能选、跑起来报未知策略"
-STRATEGIES: Dict[str, Type[BaseStrategy]] = {
-    "Ma": MaStrategy,
-    "MaCross": MaCrossStrategy,
-    "BollRsi": BollRsiStrategy,
-}
 
 # 信号判定不关心仓位大小和收益，所以资金和股数不开放给用户配：
 # 它们只要"配错了"就会以很难查的方式改变信号。具体见 _build_cerebro。
@@ -90,7 +81,7 @@ class SignalRecorder(bt.Analyzer):
             self.notify_order(order)
 
 
-def _build_cerebro(stock_df: pd.DataFrame, strategy: str, params: Dict) -> bt.Cerebro:
+def _build_cerebro(stock_df: pd.DataFrame, strategy_class, params: Dict) -> bt.Cerebro:
     """搭一个只跑一组定参的信号引擎
 
     资金和股数在这里定死而不开放配置，是因为配小了会以很难查的方式改变信号：
@@ -116,7 +107,7 @@ def _build_cerebro(stock_df: pd.DataFrame, strategy: str, params: Dict) -> bt.Ce
     cerebro.broker.setcash(cash)
     cerebro.broker.setcommission(commission=SIGNAL_COMMISSION)
     cerebro.addsizer(bt.sizers.FixedSize, stake=SIGNAL_STAKE)
-    cerebro.addstrategy(STRATEGIES[strategy], **params)
+    cerebro.addstrategy(strategy_class, **params)
     cerebro.addanalyzer(SignalRecorder, _name="recorder")
     return cerebro
 
@@ -132,24 +123,14 @@ def _overlays_of(strat: BaseStrategy) -> List[Overlay]:
     return overlays
 
 
-def detect_signal(stock_df: pd.DataFrame, strategy: str, params: Dict) -> SignalResult:
-    """跑一遍完整历史，返回最后一根 bar 上的买卖信号
+def detect_signal(stock_df: pd.DataFrame, strategy: str, params: Dict, version: int = 1) -> SignalResult:
+    from strategy.runtime import model_for, run
 
-    Args:
-        stock_df (pd.DataFrame): 已由 utils.data.to_backtrader_df 规范化的行情
-        strategy (str): 策略名，见 STRATEGIES
-        params (Dict): 策略参数
+    return run("signal", stock_df, model_for(strategy, version, params))
 
-    Returns:
-        SignalResult: 信号、信号价、指标快照与历史买卖点
 
-    Raises:
-        KeyError: 策略名不在 STRATEGIES 里
-    """
-    if strategy not in STRATEGIES:
-        raise KeyError(f"未知策略 {strategy}，可选：{', '.join(STRATEGIES)}")
-
-    cerebro = _build_cerebro(stock_df, strategy, params)
+def compute_signal(stock_df, strategy_class, params):
+    cerebro = _build_cerebro(stock_df, strategy_class, params)
     strat = cerebro.run(maxcpus=1)[0]
     recorder: SignalRecorder = strat.analyzers.recorder
     # run() 之后还要补发最后一根 bar 上的委托通知，否则最新的信号会丢，见 SignalRecorder.flush

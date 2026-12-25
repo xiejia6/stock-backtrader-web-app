@@ -4,15 +4,15 @@ from streamlit_echarts import st_pyecharts
 from charts import draw_equity_curve, draw_pro_kline
 from frames import akshare_selector_ui, backtrader_selector_ui, params_selector_ui
 from monitor.scheduler import start_scheduler
+from strategy.catalog import active
+from strategy.runtime import model_for
 from utils.data import to_backtrader_df
 from utils.labels import (
+    METRIC_LABELS,
     METRIC_PRECISION,
     N_METRICS,
     combo_label,
-    display_name,
-    strategy_name,
 )
-from utils.load import load_strategy
 from utils.logs import logger
 from utils.processing import (
     CurveStats,
@@ -21,7 +21,7 @@ from utils.processing import (
     run_backtrader,
     run_equity_curve,
 )
-from utils.schemas import AkshareParams, StrategyBase
+from utils.schemas import AkshareParams
 
 st.set_page_config(page_title="股票回测", page_icon=":chart_with_upwards_trend:", layout="wide")
 
@@ -65,8 +65,7 @@ def metric_cards(stats: CurveStats) -> None:
         (
             "平均持仓",
             "—" if stats.avg_hold_days is None else f"{stats.avg_hold_days:.1f} 天",
-            "已平仓的每一笔，从买入那根bar到卖出那根bar的日历天数平均（不按bar数算，"
-            "周线月线也一样）",
+            "已平仓的每一笔，从买入那根bar到卖出那根bar的日历天数平均（不按bar数算，" "周线月线也一样）",
         ),
         (
             "胜率",
@@ -121,23 +120,37 @@ def main():
     kline_slot = st.empty()
 
     st.subheader("策略回测")
-    name = st.selectbox("策略", list(strategy_dict.keys()), format_func=strategy_name)
-    submitted, params = params_selector_ui(strategy_dict[name])
+    available = active()
+    selection = (
+        st.selectbox("策略", list(available), format_func=lambda k: f"{available[k].title} · {k[0]} V{k[1]}")
+        if available
+        else None
+    )
+    if selection:
+        name, version = selection
+        definition = available[selection]
+        if definition.description:
+            st.caption(definition.description)
+        param_labels = {p["name"]: p["label"] for p in definition.params}
+        submitted, params = params_selector_ui(definition.params, f"{name}_{version}")
+    else:
+        st.info("暂无启用的策略，请在策略管理中发布或启用。")
+        submitted = False
     # 表单提交过就把那组参数记下来。下面多了「净值曲线看哪一组」下拉之后必须这么做：
     # 改那个下拉会触发一次 rerun，而 rerun 里 submitted 又是 False —— 不留住的话，
     # 点一下下拉，表格和曲线会一起消失。
     if submitted:
-        st.session_state["backtest"] = (name, params)
+        st.session_state["backtest"] = (name, version, params)
     run = st.session_state.get("backtest")
     # 换了策略但没点「开始回测」时不显示：记下的那组参数是给上一个策略的，套到新策略上
     # 要么报未知参数，要么算出个没意义的结果
     equity = None
     labels, picked = [], 0
-    if run is not None and run[0] == name:
-        params = run[1]
+    if selection and run is not None and run[:2] == selection:
+        params = run[2]
         logger.info(f"market: {ak_params}")
         logger.info(f"backtrader: {bt_params}")
-        strategy = StrategyBase(name=name, params=params)
+        strategy = model_for(name, version, params, definition)
         stock_bt_df = to_backtrader_df(stock_df)
         try:
             par_df = run_backtrader(stock_bt_df, strategy, bt_params)
@@ -149,7 +162,7 @@ def main():
             par_df = None
 
         if par_df is not None:
-            par_df_display = par_df.rename(columns=display_name)
+            par_df_display = par_df.rename(columns={**param_labels, **METRIC_LABELS})
             metric_cols = par_df_display.columns[-N_METRICS:]
             st.dataframe(
                 par_df_display.style.format(f"{{:.{METRIC_PRECISION}f}}", subset=metric_cols).highlight_max(
@@ -161,7 +174,7 @@ def main():
             # 不该让人自己找。默认值只在首次渲染时生效，之后跟着用户的选择走。
             # 它同时也是**K 线**上叠哪一组带子的依据：两张图看的是同一组参数
             param_cols = list(par_df.columns[:-N_METRICS])
-            labels = [combo_label(row, param_cols) for _, row in par_df.iterrows()]
+            labels = [combo_label(row, param_cols, param_labels) or "默认参数" for _, row in par_df.iterrows()]
             picked = st.selectbox(
                 "净值曲线参数组",
                 range(len(labels)),
@@ -170,8 +183,11 @@ def main():
             )
             # 单组参数再跑一遍拿逐 bar 净值（见 run_equity_curve）；标签是中文的，参数值要
             # 转回 int 喂给 backtrader
-            one = StrategyBase(name=name, params={col: int(par_df.loc[picked, col]) for col in param_cols})
-            equity = run_equity_curve(stock_bt_df, one, bt_params)
+            one = strategy.model_copy(update={"params": {col: int(par_df.loc[picked, col]) for col in param_cols}})
+            try:
+                equity = run_equity_curve(stock_bt_df, one, bt_params)
+            except ValueError as exc:
+                st.warning(str(exc))
 
     # 回填 K 线。没跑过回测（或刚换了策略）就是一张裸 K 线：带子是策略按**某一组**参数
     # 算出来的，那一组还没定就没得叠
@@ -206,8 +222,6 @@ def main():
         )
         metric_cards(equity.stats)
 
-
-strategy_dict = load_strategy("./config/strategy.yaml")
 
 if __name__ == "__main__":
     main()

@@ -148,7 +148,7 @@ def judge(job: JobConfig) -> Tuple[pd.DataFrame, SignalResult]:
         raise RuntimeError(f"{job.symbol} 未取到行情数据，检查代码是否正确或是否已退市")
 
     stock_df = to_backtrader_df(market.df)
-    return stock_df, detect_signal(stock_df, job.strategy, job.params)
+    return stock_df, detect_signal(stock_df, job.strategy, job.params, job.strategy_version)
 
 
 def _maybe_notify(

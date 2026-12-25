@@ -122,11 +122,11 @@ python -m unittest tests.sidebar_test
 python -m unittest tests.email_chart_test tests.stock_test
 ```
 
-这六份能离线跑，一条命令跑完：
+加上策略中心的迁移、页面、脚本隔离和结果一致性测试，可一起离线跑：
 
 ```bash
 python -m unittest tests.data_test tests.processing_test tests.sidebar_test tests.monitor_test \
-  tests.email_chart_test tests.stock_test
+  tests.email_chart_test tests.stock_test tests.strategy_center_test
 ```
 
 **要联网的**是跑真实行情的那三份策略测试（`ma_test` / `macross_test` / `boll_rsi_test`，
@@ -137,6 +137,53 @@ python -m unittest tests.ma_test tests.macross_test tests.boll_rsi_test
 ```
 
 `tests/__init__.py`特意做成懒加载，就是为了让上面那六份离线用例不去碰它们。
+
+## 在线策略管理
+
+首次升级需安装新版依赖或重建一次镜像。策略、草稿和版本存入 `MONITOR_DB` 指定的 SQLite 库，
+默认是 `data/monitor.db`，Compose 已挂载 `data/`。升级前备份原库。
+首次连接会导入 Ma、MaCross、BollRsi 的代码和参数为 V1，已有任务绑定 V1。之后改策略无需重启或打包。
+
+### 开启编辑
+
+只向受信管理员提供 `STRATEGY_ADMIN_TOKEN`，未设置时关闭编辑。Compose 从环境或本地
+`.env` 读取该变量，请使用长随机口令，不要提交口令文件。应用仅对策略管理页校验口令，
+回测和定时监控仍沿用原访问方式。请部署在受控网络，远程访问使用 HTTPS。
+
+Windows 本地运行时，在项目根目录的 PowerShell 执行以下命令，输入口令后启动。
+
+```powershell
+python -m pip install -r requirements.txt
+$secret = Read-Host "策略管理员口令" -AsSecureString
+$env:STRATEGY_ADMIN_TOKEN = [System.Net.NetworkCredential]::new("", $secret).Password
+try { python serve.py } finally { Remove-Item Env:STRATEGY_ADMIN_TOKEN }
+```
+
+打开侧栏「策略管理」，用同一口令进入，能看到三条 V1 即成功。若提示未开启，检查是否从设置变量的
+同一终端启动。若编辑器或试跑报错，检查当前 Python 环境依赖和进程保护支持。排查时只提供
+Python 版本、系统类型和脱敏错误提示，不要发送口令、环境变量列表或数据库。
+
+### 使用流程
+
+1. 新建策略或复制已有策略。编码首次保存后固定。类名统一为 `Strategy(BaseStrategy)`，实现
+   `next(self)`，可以覆盖 `signal_context`、`overlay_periods` 和 `overlay_series`。编辑器提供
+   `bt.ind`、`bt.indicators`、`bt.Order`、`bt.And/Or/If`、`deque`、`sqrt`，无需也不能 import。
+2. 在类中声明整数参数，如 `params = (("period", 15),)`。检查代码并识别参数后设置展示名、
+   最小值、最大值（不含）与步长。支持最多 16 个参数，每次网格回测上限 256 组。无参数时运行一次。
+3. 草稿可以保存未完成的代码，不会影响回测和监控。试跑可用模拟日线或侧栏行情，
+   均使用代码默认参数。发布时用 360 根模拟日线验证默认参数下的网格、净值和信号，不发邮件。
+   模拟数据只用于检查可执行性，完整参数组合请在回测页验证。
+4. 发布后刷新回测页和监控页即可选择。新任务固定到所选版本，编辑旧任务才能主动切换版本。
+   停用只从回测和新任务中移除，已有任务仍照常运行，需停止时在监控页停用对应任务。
+   回滚将历史内容发布为下一版，保留现有草稿。未发布的策略可删除，已发布的保留历史并支持停用。
+
+### 运行边界
+
+随包内置代码按原路径在应用中运行。页面脚本通过独立 Python 进程执行，使用临时目录、精简环境、
+JSON 输入输出和受限的 Python 接口，单次限时 60 秒，CPU 时间上限 45 秒，内存上限 1 GiB。
+Linux 镜像依赖 libseccomp2，Windows 使用作业对象和 Python 审计钩子。无法启用限制时拒绝执行脚本。
+这些限制用于降低误操作风险，尤其 Windows 审计钩子不构成针对恶意代码的安全沙箱。
+仅运行经过检查的可信策略，禁止在脚本中写入密钥或粘贴来源不明的代码。
 
 ## 支持的策略
 

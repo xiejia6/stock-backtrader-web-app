@@ -49,9 +49,7 @@ OVERLAY_LABELS = {
 
 LABELS = {**PARAM_LABELS, **METRIC_LABELS, **CURVE_LABELS, **OVERLAY_LABELS}
 
-# 策略名与行情选项的中文展示名。这些值是回测和取数的**入参**（config/strategy.yaml
-# 的键要拼成 MaStrategy 类名，period/adjust 直接透传给取数接口），所以只能在展示层
-# 映射，不能改值本身：下拉框配 st.selectbox(..., format_func=...) 用它。
+# 内置策略首次入库的默认名称。编辑后的名称随策略版本保存。
 STRATEGY_LABELS = {
     "Ma": "单均线",
     "MaCross": "双均线交叉",
@@ -89,7 +87,7 @@ def display_name(column: str) -> str:
     return LABELS.get(column, column)
 
 
-def combo_label(row: pd.Series, param_columns: Sequence[str]) -> str:
+def combo_label(row: pd.Series, param_columns: Sequence[str], labels=None) -> str:
     """结果表一行的展示标签，形如 `均线周期=15`
 
     「净值曲线画哪一组参数」的下拉框用它 —— 下拉里看到的和表格里那一行是同一套中文
@@ -109,4 +107,4 @@ def combo_label(row: pd.Series, param_columns: Sequence[str]) -> str:
         # :g 去掉整数值的小数点，2.5 这种真小数照旧。
         return f"{value:g}" if isinstance(value, float) else str(value)
 
-    return " · ".join(f"{display_name(col)}={value_of(row[col])}" for col in param_columns)
+    return " · ".join(f"{(labels or {}).get(col, display_name(col))}={value_of(row[col])}" for col in param_columns)

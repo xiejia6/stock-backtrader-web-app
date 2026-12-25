@@ -31,6 +31,7 @@ JOB_FIELDS = (
     "period",
     "adjust",
     "strategy",
+    "strategy_version",
     "params",
     "cron",
     "notify_mode",
@@ -47,6 +48,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     period          TEXT    NOT NULL,
     adjust          TEXT    NOT NULL,
     strategy        TEXT    NOT NULL,
+    strategy_version INTEGER NOT NULL DEFAULT 1,
     params          TEXT    NOT NULL,
     cron            TEXT    NOT NULL,
     notify_mode     TEXT    NOT NULL,
@@ -95,6 +97,7 @@ SMTP_KEY = "smtp"
 # CREATE TABLE IF NOT EXISTS 只在表不存在时动手，已有的表不会因为 SCHEMA 里
 # 多了一列就多出这一列，所以迁移得单独做一趟。
 ADDED_COLUMNS = {
+    "strategy_version": "INTEGER NOT NULL DEFAULT 1",
     "recipients": "TEXT NOT NULL DEFAULT '[]'",
 }
 
@@ -112,11 +115,16 @@ def _ensure_schema(conn: sqlite3.Connection, path: Path) -> None:
     """
     if path in _initialized:
         return
+    from strategy.catalog import initialize
+
     conn.executescript(SCHEMA)
+    conn.execute("BEGIN IMMEDIATE")
     for column, ddl in ADDED_COLUMNS.items():
         if column not in {row["name"] for row in conn.execute("PRAGMA table_info(jobs)")}:
             conn.execute(f"ALTER TABLE jobs ADD COLUMN {column} {ddl}")
             logger.info(f"监控库已补列: jobs.{column}")
+    initialize(conn)
+    conn.commit()
     _initialized.add(path)
 
 
@@ -163,6 +171,7 @@ def _row_to_job(row: sqlite3.Row) -> JobConfig:
         period=row["period"],
         adjust=row["adjust"],
         strategy=row["strategy"],
+        strategy_version=row["strategy_version"],
         params=json.loads(row["params"]),
         cron=row["cron"],
         notify_mode=row["notify_mode"],
@@ -213,6 +222,7 @@ def save_job(job: JobConfig) -> int:
         job.period,
         job.adjust,
         job.strategy,
+        job.strategy_version,
         json.dumps(job.params, ensure_ascii=False),
         job.cron,
         job.notify_mode,
@@ -221,6 +231,16 @@ def save_job(job: JobConfig) -> int:
     )
 
     with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        available = conn.execute(
+            """SELECT 1 FROM strategy_versions v JOIN strategies s USING(code)
+            WHERE v.code=? AND v.version=? AND ((s.enabled=1 AND v.version=(
+                SELECT MAX(version) FROM strategy_versions WHERE code=v.code))
+                OR EXISTS (SELECT 1 FROM jobs WHERE id=? AND strategy=v.code AND strategy_version=v.version))""",
+            (job.strategy, job.strategy_version, job.id),
+        ).fetchone()
+        if not available:
+            raise ValueError("策略版本已变化或停用，请重新选择")
         if job.id is None:
             placeholders = ", ".join("?" * (len(JOB_FIELDS) + 2))
             cur = conn.execute(

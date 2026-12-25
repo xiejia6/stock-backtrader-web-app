@@ -57,6 +57,7 @@ class JobConfig(BaseModel):
     period: str = "daily"
     adjust: str = "qfq"
     strategy: str = "Ma"
+    strategy_version: int = 1
     params: Dict[str, Any] = Field(default_factory=dict)
     # 5 段式 cron（分 时 日 月 周），按 Asia/Shanghai 解释。
     # 默认与 pages/1_Monitor.py 的 DEFAULT_CRON 一致：工作日 18:05，也就是当天日K（17:30）

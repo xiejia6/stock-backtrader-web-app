@@ -14,14 +14,9 @@ from charts import render_test_chart
 from monitor import notify, runner, store
 from monitor.scheduler import get_scheduler, next_run_time, sync_jobs, validate_cron
 from monitor.schemas import JobConfig, RunRecord, SmtpConfig
-from strategy import BollRsiStrategy, MaCrossStrategy, MaStrategy
-from utils.labels import STRATEGY_LABELS
+from strategy.catalog import BUILTINS, active, version_of
 
 st.set_page_config(page_title="定时监控", page_icon=":alarm_clock:", layout="wide")
-
-# 和执行侧 monitor/signals.py 的 STRATEGIES 各存一份，目前没有共用，
-# 新增策略两边都要加，漏一个就是"页面上能选、跑起来报未知策略"
-STRATEGIES = {"Ma": MaStrategy, "MaCross": MaCrossStrategy, "BollRsi": BollRsiStrategy}
 
 PERIODS = ("daily", "weekly", "monthly")
 ADJUSTS = {"前复权": "qfq", "后复权": "hfq", "不复权": ""}
@@ -60,15 +55,6 @@ CRON_HELP = (
 store.init_db()
 # 本地 `streamlit run` 时调度器随首个页面加载启动；Docker 走 serve.py 提前启动
 get_scheduler()
-
-
-def strategy_defaults(name: str) -> Dict[str, Any]:
-    """策略类上声明的参数默认值。printlog 是调试开关，不进配置。
-
-    这里在**类**上取参数，只能用 _getitems()；_getkwargs() 是实例方法，
-    类上调用会抛 "missing 1 required positional argument: 'self'"。
-    """
-    return {k: v for k, v in STRATEGIES[name].params._getitems() if k != "printlog"}
 
 
 def index_of(options, value, default: int = 0) -> int:
@@ -135,15 +121,24 @@ def render_job_form(job: Optional[JobConfig], nonce: int) -> None:
 
     # 策略和 cron 放在 form 外面。form 内的控件改动要等提交才生效，
     # 放里面会导致「切换策略后参数输入框不跟着变」。
-    # format_func 只改显示，返回的仍是 Ma / MaCross —— 这个键要拼成类名。
-    strategy_key = st.selectbox(
+    choices = active()
+    current = (job.strategy, job.strategy_version) if editing else None
+    if editing and current not in choices:
+        choices[current] = version_of(*current)
+        st.caption("当前任务仍使用已绑定的历史或停用版本。切换到新版后，参数会重置为新版默认值。")
+    if not choices:
+        st.info("暂无可选策略，请先发布或启用策略。")
+        return
+    selection = st.selectbox(
         "策略",
-        list(STRATEGIES),
-        index=index_of(STRATEGIES, job.strategy if editing else "Ma"),
+        list(choices),
+        index=index_of(choices, current),
         key=widget_key("strategy", target, nonce),
-        format_func=lambda k: STRATEGY_LABELS.get(k, k),
-        help="下拉里的参数会跟着策略变，填入的是定参（不是寻优区间）",
+        format_func=lambda k: f"{choices[k].title} · {k[0]} V{k[1]}",
+        help="任务固定使用所选版本，发布新版不会自动切换。",
     )
+    strategy_key, version = selection
+    definition = choices[selection]
 
     st.markdown("**触发时间**")
     cron = st.text_input(
@@ -210,19 +205,19 @@ def render_job_form(job: Optional[JobConfig], nonce: int) -> None:
         )
 
         st.markdown("**策略参数**")
-        defaults = strategy_defaults(strategy_key)
-        saved_params = job.params if editing else {}
-        param_cols = st.columns(max(len(defaults), 1))
+        defaults = definition.defaults
+        saved_params = job.params if selection == current else {}
+        param_cols = st.columns(min(max(len(defaults), 1), 4))
         params: Dict[str, Any] = {}
         for i, (pname, pdefault) in enumerate(defaults.items()):
-            with param_cols[i]:
+            with param_cols[i % len(param_cols)]:
                 params[pname] = int(
                     st.number_input(
-                        pname,
+                        definition.params[i]["label"],
                         value=int(saved_params.get(pname, pdefault)),
-                        min_value=1,
+                        min_value=1 if strategy_key in BUILTINS and version == 1 else None,
                         step=1,
-                        key=widget_key(f"param_{pname}", target, nonce),
+                        key=widget_key(f"param_{strategy_key}_{version}_{pname}", target, nonce),
                     )
                 )
 
@@ -237,7 +232,6 @@ def render_job_form(job: Optional[JobConfig], nonce: int) -> None:
     if not symbol.strip():
         st.error("股票代码不能为空")
         return
-    params = params or strategy_defaults(strategy_key)
     if error := validate_cron(cron):
         st.error(f"cron 表达式无效：{error}")
         return
@@ -252,6 +246,7 @@ def render_job_form(job: Optional[JobConfig], nonce: int) -> None:
                 period=period,
                 adjust=ADJUSTS[adjust],
                 strategy=strategy_key,
+                strategy_version=version,
                 params=params,
                 cron=cron.strip(),
                 notify_mode=NOTIFY_MODES[notify_label],
@@ -290,7 +285,7 @@ def render_job_list() -> None:
             {
                 "任务": job.name,
                 "代码": job.symbol,
-                "策略": STRATEGY_LABELS.get(job.strategy, job.strategy),
+                "策略": f"{version_of(job.strategy,job.strategy_version).title} · {job.strategy} V{job.strategy_version}",
                 "参数": ", ".join(f"{k}={v}" for k, v in job.params.items()),
                 "收件人": ", ".join(job.recipients) or "（用默认）",
                 "cron": job.cron,

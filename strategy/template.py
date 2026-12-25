@@ -1,20 +1,7 @@
-"""策略模板：复制改名 + 按下面的清单注册，就是一个能跑的新策略
+"""策略模板。日常新增策略请在「策略管理」新建或复制。
 
-本文件里的 TemplateStrategy **故意没有注册**，所以它不会出现在回测页和定时监控的
-策略下拉里。上手步骤（以新增一个叫 Rsi 的策略为例，一共 6 处）：
-
-1. ``strategy/rsi.py``：复制本文件，类名改成 ``RsiStrategy``，``_name = "Rsi"``
-2. ``strategy/__init__.py``：import 并加进 ``__all__``。**这一处必须做** ——
-   utils/processing.py 是 ``getattr(__import__("strategy"), f"{name}Strategy")``
-   取类来跑寻优的，漏了就会报"无法找到策略: RsiStrategy"
-3. ``config/strategy.yaml``：加 ``Rsi:`` 段，写参数的 min/max/step。回测页左侧的
-   寻优区间就是从这读的，不加就选不到这个策略
-4. ``utils/labels.py``：``STRATEGY_LABELS`` 加 ``"Rsi": "中文名"``；新参数名加进
-   ``PARAM_LABELS``，否则结果表里显示的还是英文键
-5. ``pages/1_Monitor.py`` 和 ``monitor/signals.py``：两个 ``STRATEGIES`` 字典都要加。
-   页面侧和执行侧各存了一份，目前没有共用，漏一个就是"页面上能选、跑起来报未知策略"
-6. ``tests/rsi_test.py`` + ``tests/__init__.py``：照 tests/ma_test.py 写，寻优区间
-   取小一点，别让测试跑太久
+如需复用本例，将下面的类复制到页面，将类名改成 Strategy，省略 import。
+页面提供 bt、BaseStrategy 及下方类型注解，编码和参数范围由页面单独维护。
 
 不用自己实现的钩子：``notify_order`` / ``notify_trade`` / ``stop`` / ``log`` 都由
 BaseStrategy 提供了。特别是不用再写 ``self.order = None`` —— 成交、取消、拒单三种
@@ -38,8 +25,7 @@ from .base import BaseStrategy
 class TemplateStrategy(BaseStrategy):
     """策略骨架：单均线择时 + 邮件/图表展示钩子
 
-    _name 同时决定三件事：config/strategy.yaml 的键、STRATEGY_LABELS 的键、
-    以及 ``f"{_name}Strategy"`` 这个类名约定。
+    _name 仅作策略日志标识。
     """
 
     _name = "Template"
